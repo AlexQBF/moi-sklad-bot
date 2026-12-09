@@ -1,0 +1,1135 @@
+/**
+ * Склад-бот Vektor Sigma: отвечает в Telegram на вопросы по данным МоегоСклада.
+ * Только чтение: в МойСклад уходят одни GET-запросы (см. msFetch_), изменить там бот ничего не может.
+ *
+ * Telegram → воркер Cloudflare (пересыльщик) → этот скрипт → OpenAI + МойСклад.
+ *
+ * Свойства скрипта: MS_TOKEN, OPENAI_KEY, BOT_TOKEN, RELAY_SECRET, WORKER_URL.
+ */
+
+var VERSION = '1.1 · 5';
+var MS = 'https://api.moysklad.ru/api/remap/1.2/';
+var TZ = 'Asia/Yerevan';
+var MS_TZ = 'Europe/Moscow';
+var STOCK_TTL = 600;          // сколько секунд помнить выгрузку товаров
+var MAX_STEPS = 8;            // сколько раз подряд ИИ может сходить в МойСклад за один вопрос
+var TOOL_LIMIT = 24000;       // знаков из одного ответа МоегоСклада, которые увидит ИИ
+var TIME_LIMIT = 270000;      // мс на один вопрос (у Google потолок 6 минут)
+var EXTRA = [];              // сообщения, которые скрипт отправит сам после ответа ИИ (длинные списки)
+var OWN_BRANDS = 'Deus, Хулиган, Spectrum, Kraken, Satyr, Original Virginia, Morpheus';
+
+var SETTINGS = [
+  ['Чаты бота', '', 'Личные номера людей (и, если нужно, номера чатов) через запятую. Человеку из списка бот отвечает в личке и в любом чате; чату из списка — всем его участникам. Номер показывает /sklad_id'],
+  ['Личка для участников чатов', 'да', 'да — участник разрешённого рабочего чата может писать боту и в личку'],
+  ['Модель ИИ', 'gpt-6.2-sol', 'Модель OpenAI, которая читает вопрос и ходит в МойСклад'],
+  ['Скрывать себестоимость и прибыль', 'нет', 'нет — бот видит и называет закупочные цены, себестоимость, прибыль и маржу; да — эти данные от него скрыты'],
+  ['Доп. инструкция', '', 'Свои правила для бота обычным языком (необязательно)']
+];
+var LOG_HEADER = ['Когда', 'Чат', 'Кто', 'Вопрос', 'Куда ходил', 'Секунд', 'Ответ'];
+
+/* ───────────────────────── Меню и настройка ───────────────────────── */
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Склад-бот')
+    .addItem('Настроить (листы, проверка)', 'nastroit')
+    .addItem('Подключить к Telegram', 'podkluchitBota')
+    .addItem('Проверить всю цепочку', 'proverit')
+    .addToUi();
+}
+
+function nastroit() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var st = ss.getSheetByName('Настройки') || ss.insertSheet('Настройки');
+  if (st.getLastRow() === 0) {
+    st.appendRow(['Параметр', 'Значение', 'Пояснение']);
+    st.getRange(1, 1, 1, 3).setFontWeight('bold');
+    st.setColumnWidth(1, 260); st.setColumnWidth(2, 260); st.setColumnWidth(3, 620);
+  }
+  var have = {};
+  st.getDataRange().getValues().forEach(function (r) { have[String(r[0]).trim()] = true; });
+  SETTINGS.forEach(function (r) { if (!have[r[0]]) st.appendRow(r); });
+  // Старая настройка заменена на «Скрывать себестоимость и прибыль».
+  var vals = st.getDataRange().getValues();
+  for (var i = vals.length - 1; i >= 1; i--) if (String(vals[i][0]).trim() === 'Показывать себестоимость и прибыль') st.deleteRow(i + 1);
+
+  var lg = ss.getSheetByName('Журнал') || ss.insertSheet('Журнал');
+  if (lg.getLastRow() === 0) {
+    lg.appendRow(LOG_HEADER);
+    lg.getRange(1, 1, 1, LOG_HEADER.length).setFontWeight('bold');
+    lg.setFrozenRows(1);
+  }
+
+  var lines = ['Склад-бот ' + VERSION];
+  ['MS_TOKEN', 'OPENAI_KEY', 'BOT_TOKEN', 'RELAY_SECRET', 'WORKER_URL'].forEach(function (k) {
+    lines.push((prop_(k) ? '✅ ' : '❌ нет свойства ') + k);
+  });
+  if (prop_('MS_TOKEN')) {
+    try {
+      var stores = msGet_('entity/store', { limit: 100 }).rows || [];
+      lines.push('✅ МойСклад отвечает, складов: ' + stores.length + ' (' + stores.map(function (s) { return s.name; }).join(', ') + ')');
+    } catch (e) { lines.push('❌ МойСклад: ' + e.message); }
+  }
+  say_(lines.join('\n'));
+}
+
+function podkluchitBota() {
+  var me = tg_('getMe', {});
+  if (!me.ok) return say_('Telegram не принял BOT_TOKEN: ' + me.description);
+  PropertiesService.getScriptProperties().setProperty('BOT_NAME', me.result.username);
+  var url = String(prop_('WORKER_URL')).replace(/\/+$/, '') + '/webhook';
+  var r = tg_('setWebhook', { url: url, secret_token: prop_('RELAY_SECRET'), allowed_updates: ['message'] });
+  tg_('setMyCommands', { commands: [
+    { command: 'sklad', description: 'Вопрос по МоемуСкладу: /sklad сколько Deus малины' },
+    { command: 'sklad_status', description: 'Склад-бот: версия и проверка связи' },
+    { command: 'sklad_id', description: 'Склад-бот: номер этого чата' }
+  ] });
+  say_(r.ok ? 'Готово: бот @' + me.result.username + ' подключён к ' + url : 'Не получилось: ' + r.description);
+}
+
+/** Проверяет всю цепочку Telegram → воркер → этот скрипт и говорит, где обрыв. */
+function proverit() {
+  var L = ['Склад-бот ' + VERSION, ''];
+  var missing = ['MS_TOKEN', 'OPENAI_KEY', 'BOT_TOKEN', 'RELAY_SECRET', 'WORKER_URL'].filter(function (k) { return !prop_(k); });
+  if (missing.length) L.push('❌ Нет свойств скрипта: ' + missing.join(', '));
+  if (!/^[A-Za-z0-9_-]{1,256}$/.test(prop_('RELAY_SECRET'))) L.push('❌ RELAY_SECRET: можно только латинские буквы, цифры, _ и - (без пробелов)');
+  var worker = String(prop_('WORKER_URL')).trim().replace(/\/+$/, '');
+  if (worker && !/^https:\/\//.test(worker)) L.push('❌ WORKER_URL должен начинаться с https://');
+
+  var me = tg_('getMe', {});
+  L.push(me.ok ? '✅ 1. Telegram принимает BOT_TOKEN: @' + me.result.username : '❌ 1. Telegram не принимает BOT_TOKEN: ' + me.description);
+
+  if (me.ok) {
+    var wi = tg_('getWebhookInfo', {}), w = wi.result || {};
+    if (!w.url) L.push('❌ 2. Бот не подключён к воркеру → запусти функцию podkluchitBota');
+    else if (w.url !== worker + '/webhook') L.push('❌ 2. Бот смотрит на другой адрес: ' + w.url + '\n   а в WORKER_URL: ' + worker + ' → исправь WORKER_URL и запусти podkluchitBota');
+    else L.push('✅ 2. Telegram шлёт сообщения на воркер');
+    if (w.pending_update_count) L.push('   в очереди сообщений: ' + w.pending_update_count);
+    if (w.last_error_message) L.push('   последняя ошибка Telegram (' + Utilities.formatDate(new Date(w.last_error_date * 1000), TZ, 'dd.MM HH:mm') + '): ' + w.last_error_message);
+  }
+
+  if (worker) {
+    try {
+      var g = UrlFetchApp.fetch(worker, { muteHttpExceptions: true });
+      var gt = g.getContentText().slice(0, 120);
+      L.push(g.getResponseCode() === 200 && gt.indexOf('пересыльщик') >= 0 ? '✅ 3. Воркер на месте: ' + gt
+        : '❌ 3. По адресу WORKER_URL не наш воркер (код ' + g.getResponseCode() + '): ' + gt.replace(/\s+/g, ' '));
+      var c = UrlFetchApp.fetch(worker + '/check', { method: 'post', muteHttpExceptions: true, payload: '{}', contentType: 'application/json',
+        headers: { 'X-Telegram-Bot-Api-Secret-Token': prop_('RELAY_SECRET') } });
+      var code = c.getResponseCode(), body = c.getContentText();
+      if (code === 403) L.push('❌ 4. RELAY_SECRET в Cloudflare не задан или не совпадает со свойством скрипта');
+      else if (code !== 200 || body.charAt(0) !== '{') L.push('❌ 4. Воркер старой версии или не выложен (код ' + code + ') → выложи worker.js 1.0 · 2');
+      else {
+        var j = JSON.parse(body);
+        L.push('✅ 4. Секрет в Cloudflare совпадает');
+        if (!j.script_url) L.push('❌ 5. В Cloudflare не задан SCRIPT_URL');
+        else {
+          if (!j.ends_exec) L.push('❌ 5. SCRIPT_URL должен заканчиваться на /exec (это адрес веб-приложения из «Управление развертываниями»)');
+          var gtxt = (j.get && j.get.text) || (j.get && j.get.error) || '';
+          var ver = (gtxt.match(/версия (.+)$/) || [])[1];
+          if (gtxt.indexOf('Склад-бот Vektor Sigma') < 0) L.push('❌ 5. Воркер не может открыть веб-приложение (код ' + (j.get && j.get.status) + '). Чаще всего: при развертывании доступ не «Все» или адрес в SCRIPT_URL не тот.');
+          else if (ver && ver.trim() !== VERSION) L.push('⚠️ 5. Развёрнута старая версия скрипта (' + ver.trim() + ', а код ' + VERSION + ') → Управление развертываниями → карандаш → Новая версия');
+          else L.push('✅ 5. Воркер видит веб-приложение скрипта');
+          var ptxt = (j.post && j.post.text) || (j.post && j.post.error) || '';
+          if (ptxt.trim() === 'ok') L.push('✅ 6. Скрипт принимает сообщения от воркера');
+          else if (ptxt.indexOf('forbidden') >= 0) L.push('❌ 6. Скрипт не принял секрет: SCRIPT_URL ведёт на другой скрипт или развёрнута старая версия');
+          else L.push('❌ 6. Скрипт не принял сообщение (код ' + (j.post && j.post.status) + '): ' + ptxt.replace(/\s+/g, ' ').slice(0, 150));
+        }
+      }
+    } catch (e) { L.push('❌ 3. Воркер не открывается: ' + e.message); }
+  }
+  var bad = L.filter(function (x) { return x.indexOf('❌') === 0 || x.indexOf('⚠️') === 0; }).length;
+  L.push('', bad ? 'Чини первый пункт с ❌ и запускай проверку снова.' : 'Всё на месте. Напиши боту /sklad_status.');
+  say_(L.join('\n'));
+}
+
+function say_(text) {
+  Logger.log(text);
+  try { SpreadsheetApp.getUi().alert(text); } catch (e) { /* запуск не из таблицы */ }
+}
+
+function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k) || ''; }
+
+function config_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var st = ss.getSheetByName('Настройки');
+  var m = {};
+  if (st) st.getDataRange().getValues().forEach(function (r) { m[String(r[0]).trim()] = String(r[1] === null ? '' : r[1]).trim(); });
+  var yes = function (v) { return /^(да|yes|true|1)$/i.test(v || ''); };
+  return {
+    chats: (m['Чаты бота'] || '').split(/[,;\s]+/).filter(String),
+    dmForMembers: yes(m['Личка для участников чатов'] === undefined ? 'да' : m['Личка для участников чатов']),
+    model: m['Модель ИИ'] || 'gpt-6.2-sol',
+    showProfit: !yes(m['Скрывать себестоимость и прибыль']),
+    extra: m['Доп. инструкция'] || ''
+  };
+}
+
+/* ───────────────────────── Вход ───────────────────────── */
+
+function doGet() {
+  return ContentService.createTextOutput('Склад-бот Vektor Sigma, версия ' + VERSION);
+}
+
+function doPost(e) {
+  var out = ContentService.createTextOutput('ok');
+  try {
+    var secret = prop_('RELAY_SECRET');
+    if (!secret || !e || !e.parameter || e.parameter.key !== secret) return ContentService.createTextOutput('forbidden');
+    var update = JSON.parse(e.postData.contents);
+    var cache = CacheService.getScriptCache();
+    var seen = 'u:' + update.update_id;
+    if (cache.get(seen)) return out;
+    cache.put(seen, '1', 21600);
+    handleUpdate_(update);
+  } catch (err) {
+    Logger.log('doPost: ' + (err && err.stack || err));
+  }
+  return out;
+}
+
+function handleUpdate_(update) {
+  var msg = update.message;
+  if (!msg || !msg.from || msg.from.is_bot) return;
+  var text = String(msg.text || msg.caption || '').trim();
+  if (!text) return;
+
+  var cfg = config_();
+  var bot = prop_('BOT_NAME');
+  var isPrivate = msg.chat.type === 'private';
+  var mention = bot ? new RegExp('@' + bot + '\\b', 'ig') : null;
+  var cmd = (text.match(/^\/([a-z_]+)(@\w+)?/i) || [])[0] || '';
+  var cmdName = cmd.replace(/^\//, '').replace(/@.*$/, '').toLowerCase();
+  if (cmd && /@/.test(cmd) && bot && cmd.toLowerCase().indexOf('@' + bot.toLowerCase()) < 0) return; // команда другому боту
+  var mentioned = !!(mention && mention.test(text));
+  var replyToBot = !!(msg.reply_to_message && msg.reply_to_message.from && bot &&
+    String(msg.reply_to_message.from.username || '').toLowerCase() === bot.toLowerCase());
+  var ourCmd = ['sklad', 'sklad_status', 'sklad_id', 'start', 'help'].indexOf(cmdName) >= 0;
+
+  // В группе бот молчит, пока к нему не обратились.
+  if (!isPrivate && !mentioned && !replyToBot && !(ourCmd && cmdName.indexOf('sklad') === 0)) return;
+
+  if (cmdName === 'sklad_id') {
+    return send_(msg, 'Номер этого чата: <code>' + msg.chat.id + '</code>' +
+      (isPrivate ? '' : '\nВаш личный номер: <code>' + msg.from.id + '</code>'));
+  }
+
+  if (!allowed_(msg, cfg)) {
+    var cache = CacheService.getScriptCache();
+    var k = 'deny:' + msg.chat.id;
+    if (!cache.get(k)) {
+      cache.put(k, '1', 43200);
+      send_(msg, 'Доступа к боту нет. ' + (isPrivate ? 'Ваш номер: <code>' + msg.from.id + '</code>' : 'Номер чата: <code>' + msg.chat.id + '</code>, ваш личный номер: <code>' + msg.from.id + '</code>') + ' — владелец бота добавляет номер в настройку «Чаты бота».');
+    }
+    return;
+  }
+
+  if (cmdName === 'sklad_status') return send_(msg, status_(cfg));
+
+  var question = text.replace(/^\/[a-z_]+(@\w+)?/i, '');
+  if (mention) question = question.replace(mention, '');
+  question = question.trim();
+  if (cmdName === 'start' || cmdName === 'help' || !question) {
+    if (!isPrivate && !question && msg.reply_to_message && !replyToBot) {
+      question = 'Посмотри сообщение и ответь по нему.';
+    } else {
+      return send_(msg, help_(isPrivate, bot));
+    }
+  }
+  if (question.length > 3000) question = question.slice(0, 3000);
+
+  // Ответ на чужое сообщение с упоминанием бота — то сообщение идёт как контекст.
+  var quoted = '';
+  if (msg.reply_to_message && !replyToBot) {
+    quoted = String(msg.reply_to_message.text || msg.reply_to_message.caption || '').slice(0, 3000);
+  }
+
+  EXTRA = [];
+  var started = Date.now();
+  var who = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ') || msg.from.username || String(msg.from.id);
+  var wait = tg_('sendMessage', { chat_id: msg.chat.id, text: '⏳ Смотрю в МойСклад…', reply_to_message_id: msg.message_id, allow_sending_without_reply: true });
+  var waitId = wait.ok ? wait.result.message_id : null;
+
+  var hKey = 'h:' + msg.chat.id + ':' + msg.from.id;
+  var history = [];
+  try { history = JSON.parse(CacheService.getScriptCache().get(hKey) || '[]'); } catch (e) { history = []; }
+
+  var used = [], answer;
+  try {
+    var userText = quoted ? 'Сообщение, на которое отвечают:\n«' + quoted + '»\n\nВопрос: ' + question : question;
+    answer = ask_(userText, history, cfg, who, used, started);
+    history.push({ role: 'user', content: userText.slice(0, 1500) });
+    history.push({ role: 'assistant', content: String(answer).slice(0, 2500) });
+    CacheService.getScriptCache().put(hKey, JSON.stringify(history.slice(-8)), 1800);
+  } catch (err) {
+    Logger.log(err && err.stack || err);
+    answer = '⚠️ Не получилось ответить: ' + esc_(String(err && err.message || err).slice(0, 400));
+  }
+
+  deliver_(msg, waitId, answer);
+  EXTRA.forEach(function (text) {
+    chunks_(text, 3800).forEach(function (p) { tg_('sendMessage', { chat_id: msg.chat.id, text: p, disable_web_page_preview: true }); });
+  });
+  log_(msg, who, question, used, started, answer);
+}
+
+function allowed_(msg, cfg) {
+  var chatId = String(msg.chat.id), uid = String(msg.from.id);
+  if (cfg.chats.indexOf(uid) >= 0) return true;     // человек из списка — в личке и в любом чате
+  if (cfg.chats.indexOf(chatId) >= 0) return true;  // чат из списка — всем участникам
+  if (msg.chat.type !== 'private') return false;
+  if (!cfg.dmForMembers) return false;
+  var cache = CacheService.getScriptCache();
+  var k = 'mem:' + uid, v = cache.get(k);
+  if (v) return v === '1';
+  var ok = false;
+  cfg.chats.forEach(function (c) {
+    if (ok || c.charAt(0) !== '-') return;
+    var r = tg_('getChatMember', { chat_id: c, user_id: msg.from.id });
+    var s = r.ok && r.result && r.result.status;
+    if (s === 'creator' || s === 'administrator' || s === 'member' || (s === 'restricted' && r.result.is_member)) ok = true;
+  });
+  cache.put(k, ok ? '1' : '0', ok ? 21600 : 600);
+  return ok;
+}
+
+function help_(isPrivate, bot) {
+  return '<b>Склад-бот</b> — отвечаю на вопросы по МоемуСкладу. Только смотрю, ничего не меняю.\n\n' +
+    'Примеры:\n' +
+    '• сколько осталось Deus малины и на каких складах\n' +
+    '• что брал клиент Армен в последние три заказа\n' +
+    '• заказы за вчера\n' +
+    '• топ-10 товаров по продажам за ноябрь\n' +
+    '• какие позиции Kraken закончились\n\n' +
+    (isPrivate ? 'Просто напишите вопрос.' : 'В чате: отметьте меня @' + bot + ', ответьте на моё сообщение или напишите /sklad и вопрос.');
+}
+
+function status_(cfg) {
+  var lines = ['<b>Склад-бот</b> ' + VERSION, 'Модель: ' + esc_(cfg.model)];
+  try {
+    var t = Date.now();
+    var stores = msGet_('entity/store', { limit: 100 }).rows || [];
+    lines.push('МойСклад: отвечает за ' + ((Date.now() - t) / 1000).toFixed(1) + ' с, складов ' + stores.length);
+  } catch (e) { lines.push('МойСклад: ⚠️ ' + esc_(e.message)); }
+  lines.push('Себестоимость и прибыль: ' + (cfg.showProfit ? 'открыты' : 'скрыты'));
+  lines.push('Людей и чатов в настройке: ' + cfg.chats.length);
+  return lines.join('\n');
+}
+
+/* ───────────────────────── ИИ ───────────────────────── */
+
+function systemPrompt_(cfg, who) {
+  var now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm, EEEE');
+  return [
+    'Ты — внутренний помощник команды Vektor Sigma (Ереван): оптовая и розничная продажа кальянных табаков разных брендов, вкусов и фасовок, плюс кальяны и аксессуары. Тебе пишут менеджеры и владелец в Telegram. Сейчас спрашивает: ' + who + '.',
+    'Ты отвечаешь на вопросы по данным учётной системы МойСклад: остатки, цены, товары, клиенты (контрагенты), заказы покупателей, отгрузки, приёмки, продажи. Данные берёшь только инструментами. У тебя доступ только на чтение: создавать, менять и удалять ничего нельзя — если просят, скажи, что это делается в самом МоёмСкладе.',
+    'Сейчас ' + now + ' (время Еревана). «Сегодня», «вчера», «на этой неделе», «в ноябре» переводи в даты сам.',
+    '',
+    'Что нужно знать о базе:',
+    '• Товаров около 3300, бренд записан только в папке товара (путь папки), папки устроены неровно. Фасовка (25 г, 100 г, 200 г, 250 г…) — часть названия товара, каждая фасовка — отдельный товар.',
+    '• Названия брендов и вкусов могут быть написаны латиницей или кириллицей. Если поиск ничего не дал — попробуй другое написание (Deus / Деус), синоним вкуса или более короткий запрос, прежде чем отвечать «нет».',
+    '• Складов несколько; остаток по умолчанию называй суммарно и, если их больше одного, по складам.',
+    '• Свои бренды магазина: ' + OWN_BRANDS + '.',
+    '• Валюта — армянский драм, пиши «֏». Суммы в инструментах уже в драмах.',
+    '• Клиенты в базе заведены неаккуратно: один человек может быть под разными именами. Если нашлось несколько похожих — перечисли и спроси, кто нужен, либо покажи по всем.',
+    '• Группа клиента (b2c и др.) — это поле «группы» у контрагента.',
+    '• «Пачки», «остатки пачек» — это штуки товара на складе. В базе кроме табака есть кальяны и аксессуары: на общий вопрос про остатки вызови tovary с gruppirovat = papka_verh и назови общий итог и итоги по разделам.',
+    '• Если просят список позиций с количеством («список», «все позиции», «по позициям») — вызывай tovary с spisok_v_chat = true: полный список скрипт отправит сам отдельным сообщением, тебе останется назвать итог одной-двумя строками. Сам длинные списки не перепечатывай.',
+    '• Заказ покупателя в этой компании считается продажей. «Сколько заказов», «на какую сумму», «сколько заработали», «выручка» — считай по заказам покупателей: dokumenty, tip = customerorder, tolko_itogi = true. Статусы заказов не учитывай. «За всё время» — без дат.',
+    '• «Заработали» по умолчанию — выручка (сумма заказов). Так и называй: «выручка». Если тебе доступна прибыль (prodazhi_*, считается по отгрузкам) — добавь её второй строкой.',
+    '• B2C, B2B и другие — это группы клиентов. Заказы по группе: dokumenty с gruppa_klienta. Разбивка по группам, клиентам, дням или месяцам — параметр razbivka.',
+    '• Отчёты prodazhi_* считаются по отгрузкам, а не по заказам; используй их, когда спрашивают про продажи конкретных товаров, брендов или про прибыль.',
+    '• Тебе пишут только владельцы бизнеса: можно показывать любые данные МоегоСклада, которые удаётся прочитать.',
+    '• Себестоимость и закупочная цена — разные числа. sebestoimost считает сам МойСклад по приёмкам (точнее); zakupochnaya_tsena — поле в карточке товара, заполняется руками и может быть пустым или старым. Называй себестоимость, закупочную добавляй, если она отличается. Оба числа и наценка есть в tovary; себестоимость проданного и прибыль — в prodazhi_*.',
+    '• Долги и взаиморасчёты: попробуй ms_get report/counterparty (нужен модуль CRM). Если МойСклад ответил ошибкой доступа — скажи, что на текущем тарифе этот отчёт через API закрыт.',
+    '',
+    'Если готового инструмента для вопроса нет — используй ms_get, не отказывай сразу. Шпаргалка по JSON API 1.2:',
+    '• Справочники (entity/…): product, service, bundle, productfolder, counterparty, organization, employee, store, pricetype, currency, expenseitem, project, saleschannel, contract, uom, country.',
+    '• Документы (entity/…): customerorder, demand, salesreturn, invoiceout, purchaseorder, supply, purchasereturn, invoicein, paymentin, paymentout, cashin, cashout, move, enter, loss, inventory, retaildemand, retailsalesreturn, retailshift, pricelist, processing, internalorder. Позиции документа: entity/<тип>/<id>/positions или expand=positions.assortment.',
+    '• Отчёты (report/…): stock/all, stock/bystore, profit/byproduct, profit/bycounterparty, profit/byemployee, profit/bysaleschannel (momentFrom, momentTo), turnover/all (обороты, momentFrom, momentTo), money/byaccount (остатки денег), money/plotseries, sales/plotseries и orders/plotseries (momentFrom, momentTo, interval=day|month), dashboard/day|week|month, counterparty.',
+    '• Параметры: limit (до 1000, с expand до 100), offset, order=поле,desc, search=текст, expand=поле1,поле2.поле3, filter=поле=значение;поле>=значение (поля: name, moment, updated, sum, agent, store, state, archived и др.; ссылочные поля — полным адресом https://api.moysklad.ru/api/remap/1.2/entity/<тип>/<id>).',
+    '• Даты в ms_get — «ГГГГ-ММ-ДД ЧЧ:ММ:СС» по московскому времени, а Ереван на час впереди: начало дня в Ереване = 23:00:00 предыдущего дня по Москве. В остальных инструментах даты уже ереванские, там ничего пересчитывать не надо.',
+    '• Деньги в ms_get — в сотых долях драма, дели на 100. Вложенные объекты приходят ссылкой (id); чтобы увидеть название — expand.',
+    '• Если ответ обрезан — уменьши limit, добавь filter или иди страницами через offset. Если МойСклад вернул ошибку — прочитай её текст, исправь запрос и попробуй ещё раз.',
+    cfg.showProfit ? '' : '• Закупочные цены, себестоимость, прибыль и маржа от тебя скрыты настройкой. Если спрашивают — скажи, что эти данные в боте отключены.',
+    '',
+    'Как отвечать:',
+    '• Коротко и по делу, по-русски, без вступлений. Сначала ответ, потом детали.',
+    '• Числа бери только из инструментов, ничего не выдумывай и не округляй остатки. Если инструмент вернул не всё (поле «pokazano» меньше «naideno», или «obrezano») — скажи, что показана часть, и предложи уточнить.',
+    '• Если вопрос неоднозначный и это меняет ответ — задай один уточняющий вопрос. Если можно разумно догадаться — отвечай.',
+    '• Списки — строками через «•», до 30 строк; если строк больше — spisok_v_chat (для товаров) или главное и итог. Таблицы и Markdown не используй. Для выделения можно только теги <b> и <i>.',
+    '• На сообщения не про работу магазина и не про данные МоегоСклада отвечай одной фразой, что ты только про склад, и инструменты не вызывай.',
+    cfg.extra ? '\nДополнительные правила от команды:\n' + cfg.extra : ''
+  ].filter(function (s) { return s !== ''; }).join('\n');
+}
+
+var DATE_FROM = { type: 'string', description: 'Начало периода, ГГГГ-ММ-ДД включительно' };
+var DATE_TO = { type: 'string', description: 'Конец периода, ГГГГ-ММ-ДД включительно' };
+
+function tools_() {
+  var f = function (name, description, props, required) {
+    return { type: 'function', function: { name: name, description: description, parameters: { type: 'object', properties: props, required: required || [] } } };
+  };
+  return [
+    f('tovary', 'Поиск товаров с остатками и ценами. Ищет по словам в названии и папке (бренд, линейка, вкус, фасовка). Возвращает остаток всего, резерв, доступно, остаток по складам, цены продажи, себестоимость, закупочную цену и наценку; в итогах — стоимость остатка по себестоимости и по ценам продажи.', {
+      zapros: { type: 'string', description: 'Слова для поиска: бренд, вкус, фасовка. Пусто — все товары.' },
+      tolko_v_nalichii: { type: 'boolean', description: 'true (по умолчанию) — только с остатком больше нуля; false — все, включая закончившиеся' },
+      tolko_zakonchilis: { type: 'boolean', description: 'true — только товары с нулевым остатком' },
+      sklad: { type: 'string', description: 'Часть названия склада, если нужен один склад' },
+      gruppirovat: { type: 'string', enum: ['net', 'papka', 'papka_verh'], description: 'papka — вместо списка товаров итоги по папкам (позиций и штук); papka_verh — итоги по разделам верхнего уровня' },
+      spisok_v_chat: { type: 'boolean', description: 'true — полный список найденных позиций «название — количество» скрипт сам отправит в чат отдельным сообщением; тебе вернутся только итоги' },
+      limit: { type: 'integer', description: 'Сколько товаров вернуть, по умолчанию 40, максимум 150' }
+    }),
+    f('kontragenty', 'Поиск клиентов (контрагентов) по имени, телефону, почте. Возвращает id, имя, контакты, группы, сумму продаж.', {
+      zapros: { type: 'string', description: 'Имя, часть имени, телефон или почта' },
+      gruppa: { type: 'string', description: 'Группа контрагента, например b2c' },
+      limit: { type: 'integer', description: 'По умолчанию 15, максимум 100' }
+    }),
+    f('dokumenty', 'Документы МоегоСклада за период и/или по клиенту, от новых к старым: заказы покупателей, отгрузки, приёмки и др.', {
+      tip: { type: 'string', enum: DOC_TYPES,
+        description: 'customerorder — заказ покупателя, demand — отгрузка, supply — приёмка, purchaseorder — заказ поставщику, salesreturn — возврат покупателя, purchasereturn — возврат поставщику, move — перемещение, enter — оприходование, loss — списание, inventory — инвентаризация, paymentin/cashin — входящий платёж/приходный ордер, paymentout/cashout — исходящий платёж/расходный ордер, invoiceout — счёт покупателю, invoicein — счёт поставщика, retaildemand — розничная продажа' },
+      klient_id: { type: 'string', description: 'id контрагента из инструмента kontragenty' },
+      date_from: DATE_FROM, date_to: DATE_TO,
+      poisk: { type: 'string', description: 'Поиск по номеру документа или комментарию' },
+      s_pozitsiyami: { type: 'boolean', description: 'true — вернуть состав документов (товары, количество, цены)' },
+      tolko_itogi: { type: 'boolean', description: 'true — не список, а количество документов и общая сумма (считает все документы, а не первые 100). Без дат — за всё время' },
+      gruppa_klienta: { type: 'string', description: 'Только документы клиентов из этой группы, например b2c или b2b' },
+      razbivka: { type: 'string', enum: ['gruppa', 'klient', 'den', 'mesyats'], description: 'Вместе с итогами дать разбивку: по группам клиентов, по клиентам (топ по сумме), по дням или по месяцам' },
+      limit: { type: 'integer', description: 'По умолчанию 20, максимум 100' }
+    }, ['tip']),
+    f('prodazhi_po_tovaram', 'Отчёт по продажам товаров за период (по отгрузкам): количество и сумма продаж, возвраты. Отсортирован по сумме продаж.', {
+      date_from: DATE_FROM, date_to: DATE_TO,
+      zapros: { type: 'string', description: 'Слова в названии или папке товара, чтобы сузить (например бренд)' },
+      gruppirovat: { type: 'string', enum: ['tovar', 'papka'], description: 'papka — итоги по папкам (брендам) вместо отдельных товаров' },
+      limit: { type: 'integer', description: 'По умолчанию 30, максимум 150' }
+    }, ['date_from', 'date_to']),
+    f('prodazhi_po_klientam', 'Отчёт по продажам в разрезе покупателей за период (по отгрузкам). Отсортирован по сумме продаж.', {
+      date_from: DATE_FROM, date_to: DATE_TO,
+      zapros: { type: 'string', description: 'Часть имени клиента, чтобы сузить' },
+      limit: { type: 'integer', description: 'По умолчанию 30, максимум 150' }
+    }, ['date_from', 'date_to']),
+    f('svodka', 'Быстрые показатели МоегоСклада: продажи, заказы и деньги за сегодня, неделю или месяц.', {
+      period: { type: 'string', enum: ['day', 'week', 'month'] }
+    }, ['period']),
+    f('ms_get', 'Запасной инструмент: произвольный GET-запрос к JSON API МоегоСклада 1.2, когда остальные инструменты не подходят. Только чтение. Денежные поля в ответе — в сотых долях драма (дели на 100). Ответ обрезается, поэтому ставь limit и фильтры.', {
+      path: { type: 'string', description: 'Путь после /api/remap/1.2/, начинается с entity/ или report/ (см. шпаргалку в инструкции). Например entity/store, entity/supply, report/turnover/all, entity/counterparty/<id>' },
+      params: { type: 'object', description: 'Параметры запроса: limit, offset, filter, search, order, expand и т. п.', additionalProperties: true }
+    }, ['path'])
+  ];
+}
+
+/** Выполняет один вызов инструмента и возвращает текст для ИИ. */
+function execTool_(name, argsJson, cfg, used) {
+  var args = {}, result;
+  try { args = JSON.parse(argsJson || '{}'); } catch (e) { args = {}; }
+  used.push(name + (args.zapros ? ': ' + args.zapros : args.tip ? ': ' + args.tip : args.path ? ': ' + args.path : ''));
+  try { result = runTool_(name, args, cfg); }
+  catch (e) { result = { oshibka: String(e && e.message || e).slice(0, 800) }; }
+  var s = JSON.stringify(result);
+  if (s.length > TOOL_LIMIT) s = s.slice(0, TOOL_LIMIT) + '… {"obrezano": "ответ слишком длинный и обрезан — сузь запрос или уменьши limit"}';
+  return s;
+}
+
+var NO_MORE = 'Больше запросов делать нельзя. Ответь по тому, что уже есть, и скажи, чего не хватило.';
+
+/** Основной путь — Responses API (модель рассуждает и вызывает инструменты). Запасной — chat completions без рассуждений. */
+function ask_(question, history, cfg, who, used, started) {
+  try {
+    return askResponses_(question, history, cfg, who, used, started);
+  } catch (e) {
+    Logger.log('Responses API: ' + (e && e.message || e));
+    if (Date.now() - started > TIME_LIMIT) throw e;
+    used.push('(запасной режим: ' + String(e && e.message || e).slice(0, 150) + ')');
+    return askChat_(question, history, cfg, who, used, started);
+  }
+}
+
+function askResponses_(question, history, cfg, who, used, started) {
+  var tools = tools_().map(function (t) {
+    return { type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters, strict: false };
+  });
+  var input = (history || []).concat([{ role: 'user', content: question }]);
+  var prev = null;
+  for (var step = 0; step <= MAX_STEPS; step++) {
+    var last = step === MAX_STEPS || Date.now() - started > TIME_LIMIT;
+    var body = { model: cfg.model, instructions: systemPrompt_(cfg, who), input: input, tools: tools, store: true };
+    if (prev) body.previous_response_id = prev;
+    if (last) { body.tool_choice = 'none'; input.push({ role: 'user', content: NO_MORE }); }
+    var r = openaiPost_('responses', body);
+    prev = r.id;
+    var calls = [], text = '';
+    (r.output || []).forEach(function (item) {
+      if (item.type === 'function_call') calls.push(item);
+      if (item.type === 'message') (item.content || []).forEach(function (c) { if (c.type === 'output_text' && c.text) text += c.text; });
+    });
+    if (!calls.length || last) return text || 'Не успел собрать ответ, попробуйте сузить вопрос.';
+    input = calls.map(function (c) {
+      return { type: 'function_call_output', call_id: c.call_id, output: execTool_(c.name, c.arguments, cfg, used) };
+    });
+  }
+}
+
+function askChat_(question, history, cfg, who, used, started) {
+  var messages = [{ role: 'system', content: systemPrompt_(cfg, who) }].concat(history || []).concat([{ role: 'user', content: question }]);
+  var tools = tools_();
+  for (var step = 0; step < MAX_STEPS; step++) {
+    if (Date.now() - started > TIME_LIMIT) break;
+    var m = chat_(cfg.model, messages, tools);
+    messages.push(m);
+    if (!m.tool_calls || !m.tool_calls.length) return m.content || 'Пустой ответ ИИ.';
+    m.tool_calls.forEach(function (tc) {
+      messages.push({ role: 'tool', tool_call_id: tc.id, content: execTool_(tc.function && tc.function.name, tc.function && tc.function.arguments, cfg, used) });
+    });
+  }
+  messages.push({ role: 'user', content: NO_MORE });
+  return chat_(cfg.model, messages, null).content || 'Не успел собрать ответ, попробуйте сузить вопрос.';
+}
+
+function chat_(model, messages, tools) {
+  var body = { model: model, messages: messages, reasoning_effort: 'none' };
+  if (tools) { body.tools = tools; body.tool_choice = 'auto'; }
+  try {
+    return openaiPost_('chat/completions', body).choices[0].message;
+  } catch (e) {
+    if (String(e.message).indexOf('reasoning_effort') < 0) throw e;
+    delete body.reasoning_effort; // модель без рассуждений этот параметр не знает
+    return openaiPost_('chat/completions', body).choices[0].message;
+  }
+}
+
+function openaiPost_(path, body) {
+  var last = '';
+  for (var i = 0; i < 2; i++) {
+    var r = UrlFetchApp.fetch('https://api.openai.com/v1/' + path, {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: { Authorization: 'Bearer ' + prop_('OPENAI_KEY') },
+      payload: JSON.stringify(body)
+    });
+    var code = r.getResponseCode(), text = r.getContentText();
+    if (code === 200) return JSON.parse(text);
+    var why = text.slice(0, 300);
+    try { why = JSON.parse(text).error.message || why; } catch (e) { /* не JSON */ }
+    last = 'OpenAI ' + code + ': ' + String(why).slice(0, 300);
+    if (code !== 429 && code < 500) break;
+    Utilities.sleep(2000);
+  }
+  throw new Error(last);
+}
+
+/* ───────────────────────── Инструменты ───────────────────────── */
+
+function runTool_(name, a, cfg) {
+  var out;
+  if (name === 'tovary') out = toolTovary_(a);
+  else if (name === 'kontragenty') out = toolKontragenty_(a);
+  else if (name === 'dokumenty') out = toolDokumenty_(a);
+  else if (name === 'prodazhi_po_tovaram') out = toolProfit_('byproduct', a);
+  else if (name === 'prodazhi_po_klientam') out = toolProfit_('bycounterparty', a);
+  else if (name === 'svodka') out = toolSvodka_(a);
+  else if (name === 'ms_get') out = toolRaw_(a);
+  else throw new Error('Нет такого инструмента: ' + name);
+  return cfg.showProfit ? out : hideMoney_(out);
+}
+
+var HIDE = /(cost|profit|margin|buyprice|sebest|zakup|pribyl|marzh|закуп)/i;
+function hideMoney_(o) {
+  if (Array.isArray(o)) return o.map(hideMoney_);
+  if (o && typeof o === 'object') {
+    var r = {};
+    Object.keys(o).forEach(function (k) { if (!HIDE.test(k)) r[k] = hideMoney_(o[k]); });
+    return r;
+  }
+  return o;
+}
+
+function lim_(v, def, max) { v = parseInt(v, 10); if (!(v > 0)) v = def; return Math.min(v, max); }
+function money_(v) { return Math.round(Number(v) || 0) / 100; }
+function idOf_(href) { var m = String(href || '').match(/([0-9a-f]{8}-[0-9a-f-]{27})(?:\?|$)/i); return m ? m[1] : ''; }
+
+/** Слова без регистра, «ё», пунктуации; похожие русские и латинские буквы считаются одной буквой. */
+var LOOK = { 'а': 'a', 'в': 'b', 'е': 'e', 'к': 'k', 'м': 'm', 'н': 'h', 'о': 'o', 'р': 'p', 'с': 'c', 'т': 't', 'у': 'y', 'х': 'x' };
+function fold_(s) {
+  return String(s || '').toLowerCase().replace(/ё/g, 'е')
+    .replace(/[авекмнорстух]/g, function (c) { return LOOK[c]; })
+    .replace(/(\d)([a-zа-я])/g, '$1 $2').replace(/([a-zа-я])(\d)/g, '$1 $2')
+    .replace(/[^a-z0-9а-я]+/g, ' ').trim();
+}
+/** Одно и то же слово в русском и латинском написании: совпадение по любому из вариантов. */
+var ALIASES = [
+  ['deus', 'деус'], ['хулиган', 'hooligan', 'huligan'], ['spectrum', 'спектрум'], ['kraken', 'кракен'],
+  ['satyr', 'сатир'], ['morpheus', 'морфеус'], ['original', 'оригинал'], ['virginia', 'вирджиния'],
+  ['малина', 'raspberry'], ['клубника', 'strawberry'], ['вишня', 'cherry'], ['лимон', 'lemon'], ['манго', 'mango'],
+  ['персик', 'peach'], ['арбуз', 'watermelon'], ['дыня', 'melon'], ['виноград', 'grape'], ['яблоко', 'apple'],
+  ['апельсин', 'orange'], ['грейпфрут', 'grapefruit'], ['мята', 'mint'], ['черника', 'blueberry'], ['ананас', 'pineapple'],
+  ['банан', 'banana'], ['кокос', 'coconut'], ['лайм', 'lime'], ['груша', 'pear'], ['маракуйя', 'passion'], ['кола', 'cola']
+].map(function (g) { return g.map(function (w) { return fold_(w); }); });
+
+/** Запрос → список слов; каждое слово — набор равнозначных написаний. */
+function tokens_(q) {
+  return fold_(q).split(' ').filter(Boolean).map(function (t) {
+    for (var i = 0; i < ALIASES.length; i++) if (ALIASES[i].indexOf(t) >= 0) return ALIASES[i];
+    return [t];
+  });
+}
+function matchCount_(hay, toks) {
+  var n = 0;
+  for (var i = 0; i < toks.length; i++) {
+    for (var k = 0; k < toks[i].length; k++) if (hay.indexOf(toks[i][k]) >= 0) { n++; break; }
+  }
+  return n;
+}
+
+/* Товары и остатки: вся номенклатура одной выгрузкой, запоминается на 10 минут. */
+
+function stockIndex_() {
+  var cached = cacheGetBig_('stock2');
+  if (cached) return cached;
+
+  var first = msFetchAll_([
+    { path: 'entity/assortment', params: { limit: 1000, offset: 0 } },
+    { path: 'report/stock/bystore', params: { limit: 1000, offset: 0 } },
+    { path: 'report/stock/all', params: { limit: 1000, offset: 0 } }
+  ]);
+  var rest = [];
+  var more = function (path, j) {
+    var size = (j.meta && j.meta.size) || 0;
+    for (var off = 1000; off < size && off < 30000; off += 1000) rest.push({ path: path, params: { limit: 1000, offset: off } });
+  };
+  more('entity/assortment', first[0]); more('report/stock/bystore', first[1]); more('report/stock/all', first[2]);
+  var tail = rest.length ? msFetchAll_(rest) : [];
+
+  var items = (first[0].rows || []).slice(), byStoreRows = (first[1].rows || []).slice(), allRows = (first[2].rows || []).slice();
+  tail.forEach(function (j, i) {
+    if (rest[i].path === 'entity/assortment') items = items.concat(j.rows || []);
+    else if (rest[i].path === 'report/stock/all') allRows = allRows.concat(j.rows || []);
+    else byStoreRows = byStoreRows.concat(j.rows || []);
+  });
+  var costs = {}; // себестоимость единицы, как её считает МойСклад
+  allRows.forEach(function (r) { var id = idOf_(r.meta && r.meta.href); if (id && r.price) costs[id] = money_(r.price); });
+
+  var stores = [], storeIdx = {}, per = {};
+  byStoreRows.forEach(function (r) {
+    var id = idOf_(r.meta && r.meta.href);
+    if (!id) return;
+    (r.stockByStore || []).forEach(function (s) {
+      if (!s.stock && !s.reserve) return;
+      if (storeIdx[s.name] === undefined) { storeIdx[s.name] = stores.length; stores.push(s.name); }
+      (per[id] = per[id] || []).push([storeIdx[s.name], s.stock || 0, s.reserve || 0]);
+    });
+  });
+
+  var prices = [], priceIdx = {};
+  var rows = items.map(function (p) {
+    var pr = [];
+    (p.salePrices || []).forEach(function (sp) {
+      var n = (sp.priceType && sp.priceType.name) || 'Цена';
+      if (priceIdx[n] === undefined) { priceIdx[n] = prices.length; prices.push(n); }
+      if (sp.value) pr.push([priceIdx[n], money_(sp.value)]);
+    });
+    // [id, название, папка, код/артикул, остаток, резерв, цены, по складам, закупочная, себестоимость]
+    return [p.id, p.name || '', p.pathName || '', [p.code, p.article].filter(Boolean).join(' '), p.stock || 0, p.reserve || 0, pr, per[p.id] || [],
+      (p.buyPrice && p.buyPrice.value) ? money_(p.buyPrice.value) : 0, costs[p.id] || 0];
+  });
+
+  var idx = { at: Date.now(), stores: stores, prices: prices, rows: rows };
+  cachePutBig_('stock2', idx, STOCK_TTL);
+  return idx;
+}
+
+function toolTovary_(a) {
+  var idx = stockIndex_();
+  var toks = tokens_(a.zapros);
+  var onlyStock = a.tolko_v_nalichii !== false && !a.tolko_zakonchilis;
+  var storeNo = -1;
+  if (a.sklad) {
+    var want = fold_(a.sklad);
+    idx.stores.forEach(function (s, i) { if (storeNo < 0 && fold_(s).indexOf(want) >= 0) storeNo = i; });
+    if (storeNo < 0) return { oshibka: 'Склад не найден', sklady: idx.stores };
+  }
+
+  var scored = [], best = 0;
+  idx.rows.forEach(function (r) {
+    var n = toks.length ? matchCount_(fold_(r[1] + ' ' + r[2] + ' ' + r[3]), toks) : 0;
+    if (toks.length && n === 0) return;
+    if (n > best) best = n;
+    scored.push([n, r]);
+  });
+  var strict = best === toks.length;
+  var need = toks.length ? Math.max(1, best) : 0; // точного совпадения нет — берём товары, где совпало больше всего слов
+  var hits = [];
+  scored.forEach(function (x) {
+    if (x[0] < need) return;
+    var r = x[1], stock = r[4], reserve = r[5];
+    if (storeNo >= 0) {
+      stock = 0; reserve = 0;
+      r[7].forEach(function (s) { if (s[0] === storeNo) { stock = s[1]; reserve = s[2]; } });
+    }
+    if (onlyStock && !(stock > 0)) return;
+    if (a.tolko_zakonchilis && stock > 0) return;
+    hits.push({ n: x[0], r: r, stock: stock, reserve: reserve });
+  });
+  hits.sort(function (x, y) { return (y.n - x.n) || (y.stock - x.stock); });
+
+  var units = 0, costSum = 0, saleSum = {};
+  hits.forEach(function (h) {
+    units += h.stock;
+    costSum += h.stock * (h.r[9] || 0);
+    h.r[6].forEach(function (p) { var n = idx.prices[p[0]]; saleSum[n] = (saleSum[n] || 0) + h.stock * p[1]; });
+  });
+  var out = {
+    dannye_na: Utilities.formatDate(new Date(idx.at), TZ, 'HH:mm'),
+    naideno: hits.length, vsego_shtuk: units,
+    sebest_ostatka: Math.round(costSum), stoimost_ostatka_po_tsenam: {}
+  };
+  Object.keys(saleSum).forEach(function (n) { out.stoimost_ostatka_po_tsenam[n] = Math.round(saleSum[n]); });
+  if (toks.length && !strict && hits.length) out.netochno = 'Точного совпадения по всем словам нет, показаны похожие';
+  if (storeNo >= 0) out.sklad = idx.stores[storeNo];
+
+  if (a.spisok_v_chat && hits.length) {
+    var lines = hits.slice().sort(function (x, y) { return x.r[1] < y.r[1] ? -1 : x.r[1] > y.r[1] ? 1 : 0; })
+      .map(function (h) { return '• ' + h.r[1] + ' — ' + h.stock; });
+    var title = (a.zapros ? 'Запрос: ' + a.zapros : 'Все товары') + (storeNo >= 0 ? ' · ' + idx.stores[storeNo] : '') +
+      '\nПозиций: ' + hits.length + ', штук: ' + units + ' (на ' + out.dannye_na + ')\n\n';
+    EXTRA.push(title + lines.slice(0, 400).join('\n') + (lines.length > 400 ? '\n… и ещё ' + (lines.length - 400) + ' поз. — сузьте запрос (бренд, линейка, фасовка)' : ''));
+    out.spisok = 'Полный список (' + hits.length + ' позиций: название — количество) будет отправлен в чат отдельным сообщением сразу после твоего ответа. Не перечисляй позиции, назови только итог.';
+    out.primery = hits.slice(0, 5).map(function (h) { return h.r[1] + ' — ' + h.stock; });
+    return out;
+  }
+
+  if (a.gruppirovat === 'papka' || a.gruppirovat === 'papka_verh') {
+    var g = {};
+    hits.forEach(function (h) {
+      var k = h.r[2] || '(без папки)';
+      if (a.gruppirovat === 'papka_verh') k = k.split('/')[0];
+      g[k] = g[k] || { papka: k, pozitsiy: 0, shtuk: 0, sebest_ostatka: 0 };
+      g[k].pozitsiy++; g[k].shtuk += h.stock; g[k].sebest_ostatka += Math.round(h.stock * (h.r[9] || 0));
+    });
+    var list = Object.keys(g).map(function (k) { return g[k]; }).sort(function (x, y) { return y.shtuk - x.shtuk; });
+    out.papok = list.length; out.papki = list.slice(0, 80);
+    return out;
+  }
+
+  var limit = lim_(a.limit, 40, 150);
+  out.pokazano = Math.min(limit, hits.length);
+  out.tovary = hits.slice(0, limit).map(function (h) {
+    var r = h.r, o = { nazvanie: r[1], papka: r[2], ostatok: h.stock, rezerv: h.reserve, dostupno: h.stock - h.reserve };
+    if (r[6].length) { o.tseny = {}; r[6].forEach(function (p) { o.tseny[idx.prices[p[0]]] = p[1]; }); }
+    if (r[9]) {
+      o.sebestoimost = r[9];
+      if (r[6].length) { o.natsenka_k_sebest_pct = {}; r[6].forEach(function (p) { o.natsenka_k_sebest_pct[idx.prices[p[0]]] = Math.round((p[1] / r[9] - 1) * 100); }); }
+    }
+    if (r[8]) o.zakupochnaya_tsena = r[8];
+    if (storeNo < 0 && r[7].length > 0) { o.po_skladam = {}; r[7].forEach(function (s) { if (s[1]) o.po_skladam[idx.stores[s[0]]] = s[1]; }); }
+    return o;
+  });
+  return out;
+}
+
+function toolKontragenty_(a) {
+  var limit = lim_(a.limit, 15, 100);
+  var params = { limit: limit, order: 'name,asc' };
+  if (a.zapros) params.search = a.zapros;
+  if (a.gruppa) params.filter = 'tags=' + a.gruppa;
+  var j = msGet_('entity/counterparty', params);
+  return {
+    naideno: (j.meta && j.meta.size) || (j.rows || []).length,
+    pokazano: (j.rows || []).length,
+    klienty: (j.rows || []).map(function (c) {
+      var o = { id: c.id, imya: c.name };
+      if (c.phone) o.telefon = c.phone;
+      if (c.email) o.pochta = c.email;
+      if (c.tags && c.tags.length) o.gruppy = c.tags;
+      if (c.actualAddress) o.adres = c.actualAddress;
+      if (c.description) o.kommentariy = String(c.description).slice(0, 300);
+      if (c.salesAmount) o.summa_prodazh = money_(c.salesAmount);
+      if (c.created) o.sozdan = fromMs_(c.created);
+      if (c.archived) o.v_arhive = true;
+      return o;
+    })
+  };
+}
+
+var DOC_TYPES = ['customerorder', 'demand', 'supply', 'purchaseorder', 'salesreturn', 'purchasereturn', 'move', 'enter', 'loss', 'inventory', 'paymentin', 'paymentout', 'cashin', 'cashout', 'invoiceout', 'invoicein', 'retaildemand'];
+
+function toolDokumenty_(a) {
+  if (DOC_TYPES.indexOf(a.tip) < 0) throw new Error('Неизвестный тип документа: ' + a.tip);
+  var filter = [];
+  if (a.klient_id) filter.push('agent=' + MS + 'entity/counterparty/' + a.klient_id);
+  if (a.date_from) filter.push('moment>=' + toMs_(a.date_from, false));
+  if (a.date_to) filter.push('moment<=' + toMs_(a.date_to, true));
+  var base = { order: 'moment,desc' };
+  if (filter.length) base.filter = filter.join(';');
+  if (a.poisk) base.search = a.poisk;
+
+  if (a.tolko_itogi || a.razbivka) {
+    var needAgents = a.gruppa_klienta || a.razbivka === 'klient' || a.razbivka === 'gruppa';
+    var agents = needAgents ? agentIndex_() : null;
+    var wantTag = a.gruppa_klienta ? fold_(a.gruppa_klienta) : '';
+    var count = 0, sum = 0, seen = 0, total = 0, off = 0, groups = {};
+    while (off < 30000) {
+      base.limit = 1000; base.offset = off;
+      var page = msGet_('entity/' + a.tip, base);
+      total = (page.meta && page.meta.size) || 0;
+      (page.rows || []).forEach(function (d) {
+        seen++;
+        var ag = agents && agents[idOf_(d.agent && d.agent.meta && d.agent.meta.href)];
+        var tags = (ag && ag[1]) || [];
+        if (wantTag && !tags.some(function (t) { return fold_(t) === wantTag; })) return;
+        count++; sum += d.sum || 0;
+        if (!a.razbivka) return;
+        var keys = a.razbivka === 'gruppa' ? (tags.length ? tags : ['(без группы)'])
+          : a.razbivka === 'klient' ? [(ag && ag[0]) || '(неизвестный клиент)']
+          : [localDay_(d.moment).slice(0, a.razbivka === 'mesyats' ? 7 : 10)];
+        keys.forEach(function (k) {
+          var g = groups[k] = groups[k] || { nazvanie: k, dokumentov: 0, summa: 0 };
+          g.dokumentov++; g.summa += d.sum || 0;
+        });
+      });
+      off += 1000;
+      if ((page.rows || []).length < 1000) break;
+    }
+    var res = { tip: a.tip, dokumentov: count, summa: money_(sum), sredniy_chek: count ? Math.round(sum / count) / 100 : 0 };
+    res.period = (a.date_from || 'с начала') + ' — ' + (a.date_to || 'по сейчас');
+    if (a.gruppa_klienta) res.gruppa_klienta = a.gruppa_klienta;
+    if (a.razbivka) {
+      var gl = Object.keys(groups).map(function (k) { groups[k].summa = money_(groups[k].summa); return groups[k]; });
+      if (a.razbivka === 'den' || a.razbivka === 'mesyats') gl.sort(function (x, y) { return x.nazvanie < y.nazvanie ? 1 : -1; });
+      else gl.sort(function (x, y) { return y.summa - x.summa; });
+      res.strok_razbivki = gl.length;
+      res.razbivka = gl.slice(0, 62);
+      if (a.razbivka === 'gruppa') res.poyasnenie = 'Клиент может состоять в нескольких группах — тогда его заказ посчитан в каждой';
+    }
+    if (total > seen) res.obrezano = 'Всего документов ' + total + ', просмотрены первые ' + seen;
+    return res;
+  }
+
+  var MONEY_DOCS = ['paymentin', 'paymentout', 'cashin', 'cashout'];
+  var withPos = !!a.s_pozitsiyami && MONEY_DOCS.indexOf(a.tip) < 0;
+  base.limit = lim_(a.limit, 20, withPos ? 50 : 100);
+  var exp = ['agent', 'state'];
+  if (['move'].concat(MONEY_DOCS).indexOf(a.tip) < 0) exp.push('store');
+  if (withPos) exp.push('positions.assortment');
+  base.expand = exp.join(',');
+  if (a.gruppa_klienta) base.limit = 100;
+  var j = msGet_('entity/' + a.tip, base);
+  var rows = j.rows || [], sumAll = 0, note = '';
+  if (a.gruppa_klienta) {
+    var wt = fold_(a.gruppa_klienta);
+    rows = rows.filter(function (d) { return d.agent && (d.agent.tags || []).some(function (t) { return fold_(t) === wt; }); });
+    note = 'Группа отобрана среди последних 100 документов; для точного количества используй tolko_itogi';
+    rows = rows.slice(0, lim_(a.limit, 20, 100));
+  }
+  var docs = rows.map(function (d) {
+    sumAll += d.sum || 0;
+    var o = { nomer: d.name, data: fromMs_(d.moment), summa: money_(d.sum) };
+    if (d.agent && d.agent.name) { o.klient = d.agent.name; o.klient_id = d.agent.id; }
+    if (d.state && d.state.name) o.status = d.state.name;
+    if (d.store && d.store.name) o.sklad = d.store.name;
+    if (d.payedSum !== undefined) o.oplacheno = money_(d.payedSum);
+    if (d.shippedSum !== undefined) o.otgruzheno = money_(d.shippedSum);
+    if (d.description) o.kommentariy = String(d.description).slice(0, 300);
+    if (withPos && d.positions && d.positions.rows) {
+      o.pozitsii = d.positions.rows.map(function (p) {
+        var x = { tovar: (p.assortment && p.assortment.name) || '?', kol: p.quantity, tsena: money_(p.price) };
+        if (p.discount) x.skidka_pct = p.discount;
+        return x;
+      });
+      var size = d.positions.meta && d.positions.meta.size;
+      if (size > o.pozitsii.length) o.pozitsiy_vsego = size;
+    }
+    return o;
+  });
+  var res2 = { tip: a.tip, naideno: (j.meta && j.meta.size) || docs.length, pokazano: docs.length, summa_pokazannyh: money_(sumAll), dokumenty: docs };
+  if (note) { res2.primechanie = note; delete res2.naideno; }
+  return res2;
+}
+
+/** Все клиенты: id → [имя, группы]. Запоминается на 10 минут. */
+function agentIndex_() {
+  var cached = cacheGetBig_('agents');
+  if (cached) return cached;
+  var map = {}, off = 0;
+  while (off < 50000) {
+    var j = msGet_('entity/counterparty', { limit: 1000, offset: off });
+    (j.rows || []).forEach(function (c) { map[c.id] = [c.name || '', c.tags || []]; });
+    off += 1000;
+    if ((j.rows || []).length < 1000) break;
+  }
+  cachePutBig_('agents', map, STOCK_TTL);
+  return map;
+}
+
+/** Время МоегоСклада (Москва) → дата по Еревану, ГГГГ-ММ-ДД. Ереван всегда на час впереди Москвы. */
+function localDay_(moment) {
+  var m = String(moment || '').match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/);
+  if (!m) return String(moment || '').slice(0, 10);
+  return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] + 1, +m[5])).toISOString().slice(0, 10);
+}
+
+function toolProfit_(kind, a) {
+  if (!a.date_from || !a.date_to) throw new Error('Нужны date_from и date_to');
+  var params = { momentFrom: toMs_(a.date_from, false), momentTo: toMs_(a.date_to, true), limit: 1000, offset: 0 };
+  var rows = [];
+  while (params.offset < 20000) {
+    var j = msGet_('report/profit/' + kind, params);
+    rows = rows.concat(j.rows || []);
+    if ((j.rows || []).length < 1000) break;
+    params.offset += 1000;
+  }
+  var byProduct = kind === 'byproduct';
+  var paths = {};
+  if (byProduct) { try { stockIndex_().rows.forEach(function (r) { paths[r[0]] = r[2]; }); } catch (e) { /* без папок */ } }
+  var toks = tokens_(a.zapros);
+
+  var list = [];
+  rows.forEach(function (r) {
+    var ent = byProduct ? r.assortment : r.counterparty;
+    var o = { nazvanie: (ent && ent.name) || '?' };
+    if (byProduct) o.papka = paths[idOf_(ent && ent.meta && ent.meta.href)] || '';
+    else o.klient_id = idOf_(ent && ent.meta && ent.meta.href);
+    if (toks.length && matchCount_(fold_(o.nazvanie + ' ' + (o.papka || '')), toks) < toks.length) return;
+    Object.keys(r).forEach(function (k) {
+      if (typeof r[k] !== 'number') return;
+      o[k] = /(sum|price|cost|profit|check)$/i.test(k) ? money_(r[k]) : Math.round(r[k] * 1000) / 1000;
+    });
+    list.push(o);
+  });
+
+  var total = { sellQuantity: 0, sellSum: 0, returnSum: 0 };
+  list.forEach(function (o) { total.sellQuantity += o.sellQuantity || 0; total.sellSum += o.sellSum || 0; total.returnSum += o.returnSum || 0; });
+  var out = {
+    period: a.date_from + ' — ' + a.date_to, poyasnenie: 'sell* — продажи, return* — возвраты; Sum — сумма в драмах, Quantity — штуки',
+    strok: list.length, itogo: { prodano_shtuk: Math.round(total.sellQuantity * 1000) / 1000, summa_prodazh: Math.round(total.sellSum * 100) / 100, summa_vozvratov: Math.round(total.returnSum * 100) / 100 }
+  };
+
+  if (byProduct && a.gruppirovat === 'papka') {
+    var g = {};
+    list.forEach(function (o) {
+      var k = o.papka || '(без папки)';
+      g[k] = g[k] || { papka: k, tovarov: 0, sellQuantity: 0, sellSum: 0 };
+      g[k].tovarov++; g[k].sellQuantity += o.sellQuantity || 0; g[k].sellSum += o.sellSum || 0;
+    });
+    var gl = Object.keys(g).map(function (k) { g[k].sellSum = Math.round(g[k].sellSum * 100) / 100; return g[k]; })
+      .sort(function (x, y) { return y.sellSum - x.sellSum; });
+    out.papok = gl.length; out.papki = gl.slice(0, 80);
+    return out;
+  }
+
+  list.sort(function (x, y) { return (y.sellSum || 0) - (x.sellSum || 0); });
+  var limit = lim_(a.limit, 30, 150);
+  out.pokazano = Math.min(limit, list.length);
+  out.stroki = list.slice(0, limit);
+  return out;
+}
+
+function toolSvodka_(a) {
+  if (['day', 'week', 'month'].indexOf(a.period) < 0) throw new Error('period: day, week или month');
+  var j = msGet_('report/dashboard/' + a.period, {});
+  var walk = function (o) {
+    if (Array.isArray(o)) return o.map(walk);
+    if (o && typeof o === 'object') {
+      var r = {};
+      Object.keys(o).forEach(function (k) {
+        if (k === 'meta' || k === 'context') return;
+        r[k] = (typeof o[k] === 'number' && !/count/i.test(k)) ? money_(o[k]) : walk(o[k]);
+      });
+      return r;
+    }
+    return o;
+  };
+  var out = walk(j);
+  out.poyasnenie = 'sales — продажи, orders — заказы, money — деньги; amount, income, outcome, balance — в драмах; movementAmount — изменение к прошлому периоду';
+  return out;
+}
+
+function toolRaw_(a) {
+  var path = String(a.path || '').replace(/^\/+/, '').replace(/^api\/remap\/1\.2\//, '');
+  if (!/^(entity|report|audit|context)\/[\w\-\/]+$/.test(path)) throw new Error('path должен начинаться с entity/, report/, audit/ или context/');
+  var params = {};
+  Object.keys(a.params || {}).forEach(function (k) { params[k] = a.params[k]; });
+  if (!params.limit && !/[0-9a-f]{8}-[0-9a-f-]{27}/i.test(path)) params.limit = 50;
+  var slim = function (o, depth) {
+    if (Array.isArray(o)) return o.map(function (x) { return slim(x, depth + 1); });
+    if (o && typeof o === 'object') {
+      var r = {};
+      Object.keys(o).forEach(function (k) {
+        if (k === 'context' || k === 'group' || k === 'accountId' || k === 'shared' || k === 'files' || k === 'images') return;
+        if (k === 'meta') {
+          if (depth === 0) r.vsego = o.meta.size;
+          else if (Object.keys(o).length === 1) r.id = idOf_(o.meta.href);
+          return;
+        }
+        r[k] = slim(o[k], depth + 1);
+      });
+      return r;
+    }
+    return o;
+  };
+  return slim(msGet_(path, params), 0);
+}
+
+/* ───────────────────────── МойСклад: только чтение ───────────────────────── */
+
+function msUrl_(path, params) {
+  var q = [];
+  Object.keys(params || {}).forEach(function (k) {
+    var v = params[k];
+    if (v === undefined || v === null || v === '') return;
+    q.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+  });
+  return MS + path + (q.length ? '?' + q.join('&') : '');
+}
+
+/** Единственное место, где скрипт обращается к МоемуСкладу. Метод всегда GET. */
+function msRequest_(path, params) {
+  return {
+    url: msUrl_(path, params), method: 'get', muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + prop_('MS_TOKEN'), 'Accept-Encoding': 'gzip' }
+  };
+}
+
+function msParse_(resp) {
+  var code = resp.getResponseCode(), text;
+  try { text = resp.getContentText(); JSON.parse(text); }
+  catch (e) { try { text = Utilities.ungzip(resp.getBlob().setContentType('application/x-gzip')).getDataAsString(); } catch (e2) { text = text || ''; } }
+  var j = null;
+  try { j = JSON.parse(text); } catch (e) { /* не JSON */ }
+  if (code >= 400 || !j) {
+    var why = j && j.errors ? j.errors.map(function (x) { return x.error; }).join('; ') : String(text).slice(0, 200);
+    var err = new Error('МойСклад ' + code + ': ' + why);
+    err.code = code;
+    throw err;
+  }
+  return j;
+}
+
+function msGet_(path, params) {
+  var lastErr;
+  for (var i = 0; i < 3; i++) {
+    try {
+      var req = msRequest_(path, params);
+      return msParse_(UrlFetchApp.fetch(req.url, req));
+    } catch (e) {
+      lastErr = e;
+      if (e.code && e.code !== 429 && e.code < 500) break;
+      Utilities.sleep(1500 * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
+/** Несколько запросов одновременно; неудачные повторяются по одному. */
+function msFetchAll_(list) {
+  var resps = UrlFetchApp.fetchAll(list.map(function (x) { return msRequest_(x.path, x.params); }));
+  return resps.map(function (r, i) {
+    try { return msParse_(r); } catch (e) { return msGet_(list[i].path, list[i].params); }
+  });
+}
+
+/** Дата Еревана → время МоегоСклада (московское). */
+function toMs_(date, end) {
+  var m = String(date || '').match(/^(\d{4}-\d{2}-\d{2})/);
+  if (!m) throw new Error('Дата должна быть в виде ГГГГ-ММ-ДД: ' + date);
+  var d = Utilities.parseDate(m[1] + (end ? ' 23:59:59' : ' 00:00:00'), TZ, 'yyyy-MM-dd HH:mm:ss');
+  return Utilities.formatDate(d, MS_TZ, 'yyyy-MM-dd HH:mm:ss');
+}
+function fromMs_(moment) {
+  try {
+    var d = Utilities.parseDate(String(moment).slice(0, 19), MS_TZ, 'yyyy-MM-dd HH:mm:ss');
+    return Utilities.formatDate(d, TZ, 'dd.MM.yyyy HH:mm');
+  } catch (e) { return String(moment || ''); }
+}
+
+/* ───────────────────────── Память на время ───────────────────────── */
+
+function cachePutBig_(key, obj, ttl) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var s = JSON.stringify(obj), size = 30000, n = Math.ceil(s.length / size);
+    for (var i = 0; i < n; i += 4) {
+      var part = {};
+      for (var k = i; k < Math.min(i + 4, n); k++) part[key + ':' + k] = s.substr(k * size, size);
+      cache.putAll(part, ttl);
+    }
+    cache.put(key + ':n', String(n), ttl);
+  } catch (e) { Logger.log('cachePutBig_: ' + e); }
+}
+function cacheGetBig_(key) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var n = parseInt(cache.get(key + ':n'), 10);
+    if (!(n > 0)) return null;
+    var keys = [];
+    for (var i = 0; i < n; i++) keys.push(key + ':' + i);
+    var got = cache.getAll(keys), s = '';
+    for (var k = 0; k < n; k++) { if (got[keys[k]] === undefined || got[keys[k]] === null) return null; s += got[keys[k]]; }
+    return JSON.parse(s);
+  } catch (e) { return null; }
+}
+
+/* ───────────────────────── Telegram ───────────────────────── */
+
+function tg_(method, payload) {
+  try {
+    var r = UrlFetchApp.fetch('https://api.telegram.org/bot' + prop_('BOT_TOKEN') + '/' + method, {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true, payload: JSON.stringify(payload)
+    });
+    return JSON.parse(r.getContentText());
+  } catch (e) { return { ok: false, description: String(e) }; }
+}
+
+function esc_(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+/** Ответ ИИ → безопасный HTML для Telegram: остаются только <b>, <i>, <code>. */
+function html_(s) {
+  s = String(s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/^#{1,4}\s*(.+)$/gm, '<b>$1</b>').replace(/^\s*[-*]\s+/gm, '• ');
+  s = esc_(s).replace(/&lt;(\/?)(b|i|code)&gt;/gi, '<$1$2>').replace(/&lt;(\/?)strong&gt;/gi, '<$1b>').replace(/&lt;(\/?)em&gt;/gi, '<$1i>');
+  return s;
+}
+function plain_(s) { return String(s).replace(/<\/?(b|i|code)>/gi, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'); }
+
+function chunks_(s, size) {
+  var out = [];
+  while (s.length > size) {
+    var cut = s.lastIndexOf('\n', size);
+    if (cut < size * 0.5) cut = size;
+    out.push(s.slice(0, cut)); s = s.slice(cut).replace(/^\n+/, '');
+  }
+  if (s) out.push(s);
+  return out;
+}
+
+function send_(msg, html) {
+  return tg_('sendMessage', { chat_id: msg.chat.id, text: html, parse_mode: 'HTML', disable_web_page_preview: true,
+    reply_to_message_id: msg.message_id, allow_sending_without_reply: true });
+}
+
+function deliver_(msg, waitId, answer) {
+  var parts = chunks_(html_(answer), 3800);
+  if (!parts.length) parts = ['Пустой ответ.'];
+  parts.forEach(function (p, i) {
+    var r;
+    if (i === 0 && waitId) {
+      r = tg_('editMessageText', { chat_id: msg.chat.id, message_id: waitId, text: p, parse_mode: 'HTML', disable_web_page_preview: true });
+      if (!r.ok) r = tg_('editMessageText', { chat_id: msg.chat.id, message_id: waitId, text: plain_(p), disable_web_page_preview: true });
+      if (r.ok) return;
+    }
+    var base = { chat_id: msg.chat.id, disable_web_page_preview: true };
+    if (i === 0) { base.reply_to_message_id = msg.message_id; base.allow_sending_without_reply = true; }
+    base.text = p; base.parse_mode = 'HTML';
+    r = tg_('sendMessage', base);
+    if (!r.ok) { delete base.parse_mode; base.text = plain_(p); tg_('sendMessage', base); }
+  });
+}
+
+function log_(msg, who, question, used, started, answer) {
+  try {
+    var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Журнал');
+    if (!sh) return;
+    sh.appendRow([
+      Utilities.formatDate(new Date(), TZ, 'dd.MM.yyyy HH:mm:ss'),
+      msg.chat.title || 'личка', who, String(question).slice(0, 1000),
+      used.join('\n').slice(0, 1000), Math.round((Date.now() - started) / 1000), plain_(String(answer)).slice(0, 1500)
+    ]);
+  } catch (e) { Logger.log('log_: ' + e); }
+}

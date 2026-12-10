@@ -10,7 +10,7 @@
  * Свойства скрипта: MS_TOKEN, OPENAI_KEY, BOT_TOKEN, RELAY_SECRET, WORKER_URL.
  */
 
-var VERSION = '1.2 · 6';
+var VERSION = '1.2 · 7';
 var MS = 'https://api.moysklad.ru/api/remap/1.2/';
 var TZ = 'Asia/Yerevan';
 var MS_TZ = 'Europe/Moscow';
@@ -465,12 +465,21 @@ function askFeedback_(msg, cfg, custom) {
     return !!tg_('sendMessage', { chat_id: chatId, text: text, parse_mode: 'HTML', disable_web_page_preview: true }).ok;
   };
 
+  // Кому в личку: те, кто писал боту в личку (лист «Пользователи»), и люди из настройки «Чаты бота» —
+  // они пользовались ботом ещё до того, как он начал вести список.
+  var people = {}, order = [];
+  var addPerson = function (id, name) {
+    id = String(id).trim();
+    if (!/^\d+$/.test(id) || id === cfg.dev) return;
+    if (!people[id]) { people[id] = name || ''; order.push(id); } else if (name && !people[id]) people[id] = name;
+  };
+  usersSheet_().getDataRange().getValues().slice(1).forEach(function (r) { if (String(r[3]) === 'да') addPerson(r[0], String(r[1] || '')); });
+  cfg.chats.forEach(function (c) { addPerson(c, ''); });
+
   var dmAll = 0, dmOk = 0, failed = [];
-  usersSheet_().getDataRange().getValues().slice(1).forEach(function (r) {
-    var id = String(r[0]).trim();
-    if (!id || String(r[3]) !== 'да' || id === cfg.dev) return;
+  order.forEach(function (id) {
     dmAll++;
-    if (post(id)) dmOk++; else failed.push(String(r[1] || id));
+    if (post(id)) dmOk++; else failed.push(people[id] || 'ID ' + id);
   });
   var chats = cfg.chats.filter(function (c) { return c.charAt(0) === '-'; }), chOk = 0;
   chats.forEach(function (c) { if (post(c)) chOk++; else failed.push('чат ' + c); });

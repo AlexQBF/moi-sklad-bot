@@ -1,7 +1,7 @@
 // Пересыльщик склад-бота: принимает сообщения от Telegram и передаёт их скрипту Google.
 // Секреты воркера: RELAY_SECRET, SCRIPT_URL.
 
-const CODE_VERSION = '1.0 · 2';
+const CODE_VERSION = '1.0 · 3';
 
 export default {
   async fetch(request, env, ctx) {
@@ -36,11 +36,11 @@ export default {
 
     const body = await request.text();
 
-    // Пропускаем только сообщения с текстом или подписью — остальное скрипту не нужно.
+    // Пропускаем все сообщения: картинка, голосовое или файл без подписи могут быть отзывом.
+    // Что с ними делать, решает скрипт.
     let update;
     try { update = JSON.parse(body); } catch (e) { return new Response('ok'); }
-    const msg = update && update.message;
-    if (!msg || !(msg.text || msg.caption)) return new Response('ok');
+    if (!update || !update.message) return new Response('ok');
     if (!scriptUrl) return new Response('ok');
 
     // Telegram получает «ok» сразу, скрипт работает сколько нужно.

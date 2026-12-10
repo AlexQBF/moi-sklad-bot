@@ -4,10 +4,13 @@
  *
  * Telegram → воркер Cloudflare (пересыльщик) → этот скрипт → OpenAI + МойСклад.
  *
+ * Обратная связь (/feedback, /dev, /askfeedback, /feedbacks) — по единому порядку ботов Vektor Sigma:
+ * листы «Отзывы» и «Пользователи» в этой же таблице.
+ *
  * Свойства скрипта: MS_TOKEN, OPENAI_KEY, BOT_TOKEN, RELAY_SECRET, WORKER_URL.
  */
 
-var VERSION = '1.1 · 5';
+var VERSION = '1.2 · 6';
 var MS = 'https://api.moysklad.ru/api/remap/1.2/';
 var TZ = 'Asia/Yerevan';
 var MS_TZ = 'Europe/Moscow';
@@ -23,9 +26,12 @@ var SETTINGS = [
   ['Личка для участников чатов', 'да', 'да — участник разрешённого рабочего чата может писать боту и в личку'],
   ['Модель ИИ', 'gpt-6.2-sol', 'Модель OpenAI, которая читает вопрос и ходит в МойСклад'],
   ['Скрывать себестоимость и прибыль', 'нет', 'нет — бот видит и называет закупочные цены, себестоимость, прибыль и маржу; да — эти данные от него скрыты'],
-  ['Доп. инструкция', '', 'Свои правила для бота обычным языком (необязательно)']
+  ['Доп. инструкция', '', 'Свои правила для бота обычным языком (необязательно)'],
+  ['Разработчик (ID в Telegram)', '', 'Кому бот пересылает отзывы. Заполняется само: разработчик пишет боту в личку /dev']
 ];
 var LOG_HEADER = ['Когда', 'Чат', 'Кто', 'Вопрос', 'Куда ходил', 'Секунд', 'Ответ'];
+var FB_HEADER = ['Когда (Ереван)', 'Кто', 'Username', 'ID', 'Чат', 'Отзыв', 'Версия бота', 'Дошло разработчику', 'Статус (для разработчика)'];
+var USERS_HEADER = ['ID', 'Имя', 'Username', 'Личка', 'Первый раз', 'Последний раз'];
 
 /* ───────────────────────── Меню и настройка ───────────────────────── */
 
@@ -58,6 +64,7 @@ function nastroit() {
     lg.getRange(1, 1, 1, LOG_HEADER.length).setFontWeight('bold');
     lg.setFrozenRows(1);
   }
+  fbSheet_(); usersSheet_();
 
   var lines = ['Склад-бот ' + VERSION];
   ['MS_TOKEN', 'OPENAI_KEY', 'BOT_TOKEN', 'RELAY_SECRET', 'WORKER_URL'].forEach(function (k) {
@@ -76,12 +83,14 @@ function podkluchitBota() {
   var me = tg_('getMe', {});
   if (!me.ok) return say_('Telegram не принял BOT_TOKEN: ' + me.description);
   PropertiesService.getScriptProperties().setProperty('BOT_NAME', me.result.username);
+  PropertiesService.getScriptProperties().setProperty('BOT_TITLE', me.result.first_name || '');
   var url = String(prop_('WORKER_URL')).replace(/\/+$/, '') + '/webhook';
   var r = tg_('setWebhook', { url: url, secret_token: prop_('RELAY_SECRET'), allowed_updates: ['message'] });
   tg_('setMyCommands', { commands: [
     { command: 'sklad', description: 'Вопрос по МоемуСкладу: /sklad сколько Deus малины' },
     { command: 'sklad_status', description: 'Склад-бот: версия и проверка связи' },
-    { command: 'sklad_id', description: 'Склад-бот: номер этого чата' }
+    { command: 'sklad_id', description: 'Склад-бот: номер этого чата' },
+    { command: 'feedback', description: 'Пожелание или замечание разработчику' }
   ] });
   say_(r.ok ? 'Готово: бот @' + me.result.username + ' подключён к ' + url : 'Не получилось: ' + r.description);
 }
@@ -160,7 +169,8 @@ function config_() {
     dmForMembers: yes(m['Личка для участников чатов'] === undefined ? 'да' : m['Личка для участников чатов']),
     model: m['Модель ИИ'] || 'gpt-6.2-sol',
     showProfit: !yes(m['Скрывать себестоимость и прибыль']),
-    extra: m['Доп. инструкция'] || ''
+    extra: m['Доп. инструкция'] || '',
+    dev: (m['Разработчик (ID в Telegram)'] || '').replace(/\D/g, '')
   };
 }
 
@@ -191,30 +201,44 @@ function handleUpdate_(update) {
   var msg = update.message;
   if (!msg || !msg.from || msg.from.is_bot) return;
   var text = String(msg.text || msg.caption || '').trim();
-  if (!text) return;
+  var isPrivate = msg.chat.type === 'private';
+  var bot = prop_('BOT_NAME');
+  var cache = CacheService.getScriptCache();
+  var replyToBot = !!(msg.reply_to_message && msg.reply_to_message.from && bot &&
+    String(msg.reply_to_message.from.username || '').toLowerCase() === bot.toLowerCase());
+
+  // Обратная связь: ответ на просьбу написать отзыв, а в личке — и следующее сообщение (10 минут).
+  var fbWaitKey = 'fbw:' + msg.chat.id + ':' + msg.from.id;
+  var fbReply = replyToBot && String(msg.reply_to_message.text || '').indexOf(FB_ASK_MARK) === 0;
+  var fbWaiting = isPrivate && !!cache.get(fbWaitKey);
+  if (!text && !fbReply && !fbWaiting) return; // картинка или файл без подписи нужны только как отзыв
 
   var cfg = config_();
-  var bot = prop_('BOT_NAME');
-  var isPrivate = msg.chat.type === 'private';
   var mention = bot ? new RegExp('@' + bot + '\\b', 'ig') : null;
   var cmd = (text.match(/^\/([a-z_]+)(@\w+)?/i) || [])[0] || '';
   var cmdName = cmd.replace(/^\//, '').replace(/@.*$/, '').toLowerCase();
   if (cmd && /@/.test(cmd) && bot && cmd.toLowerCase().indexOf('@' + bot.toLowerCase()) < 0) return; // команда другому боту
   var mentioned = !!(mention && mention.test(text));
-  var replyToBot = !!(msg.reply_to_message && msg.reply_to_message.from && bot &&
-    String(msg.reply_to_message.from.username || '').toLowerCase() === bot.toLowerCase());
   var ourCmd = ['sklad', 'sklad_status', 'sklad_id', 'start', 'help'].indexOf(cmdName) >= 0;
+  var fbCmd = ['feedback', 'askfeedback', 'feedbacks', 'dev'].indexOf(cmdName) >= 0;
+  var addressed = !!cmd && /@/.test(cmd); // команда с именем этого бота: /feedback@бот
 
-  // В группе бот молчит, пока к нему не обратились.
-  if (!isPrivate && !mentioned && !replyToBot && !(ourCmd && cmdName.indexOf('sklad') === 0)) return;
+  // В группе бот молчит, пока к нему не обратились. Команды обратной связи в группе — только с именем бота:
+  // в общем чате несколько ботов с одинаковой командой /feedback.
+  if (!isPrivate && !mentioned && !replyToBot && !(ourCmd && cmdName.indexOf('sklad') === 0) && !(fbCmd && addressed)) return;
+
+  // Другая команда после «/feedback» без текста снимает ожидание отзыва.
+  if (cmd && cmdName !== 'feedback' && fbWaiting) { cache.remove(fbWaitKey); fbWaiting = false; }
+
+  if (cmdName === 'dev') return devCommand_(msg, cfg, isPrivate);
 
   if (cmdName === 'sklad_id') {
     return send_(msg, 'Номер этого чата: <code>' + msg.chat.id + '</code>' +
       (isPrivate ? '' : '\nВаш личный номер: <code>' + msg.from.id + '</code>'));
   }
 
-  if (!allowed_(msg, cfg)) {
-    var cache = CacheService.getScriptCache();
+  var isDev = !!cfg.dev && String(msg.from.id) === cfg.dev;
+  if (!isDev && !allowed_(msg, cfg)) {
     var k = 'deny:' + msg.chat.id;
     if (!cache.get(k)) {
       cache.put(k, '1', 43200);
@@ -222,12 +246,26 @@ function handleUpdate_(update) {
     }
     return;
   }
-
-  if (cmdName === 'sklad_status') return send_(msg, status_(cfg));
+  noteUser_(msg, isPrivate);
 
   var question = text.replace(/^\/[a-z_]+(@\w+)?/i, '');
   if (mention) question = question.replace(mention, '');
   question = question.trim();
+
+  if (cmdName === 'askfeedback' || cmdName === 'feedbacks') {
+    if (!isDev) return send_(msg, 'Эта команда — для разработчика бота.');
+    return cmdName === 'askfeedback' ? askFeedback_(msg, cfg, question) : lastFeedbacks_(msg);
+  }
+
+  // Отзыв — не вопрос боту: ИИ и МойСклад на него не запускаются.
+  var fbWord = cmd ? null : question.match(/^(отзыв|фидбек|пожелание|обратная связь)\s*:\s*/i);
+  if (cmdName === 'feedback') return feedbackFlow_(msg, cfg, question, isPrivate);
+  if (fbWord) return feedbackFlow_(msg, cfg, question.slice(fbWord[0].length).trim(), isPrivate);
+  if (!cmd && (fbReply || fbWaiting)) return feedbackFlow_(msg, cfg, question, isPrivate);
+  if (!text) return;
+
+  if (cmdName === 'sklad_status') return send_(msg, status_(cfg));
+
   if (cmdName === 'start' || cmdName === 'help' || !question) {
     if (!isPrivate && !question && msg.reply_to_message && !replyToBot) {
       question = 'Посмотри сообщение и ответь по нему.';
@@ -272,6 +310,186 @@ function handleUpdate_(update) {
   log_(msg, who, question, used, started, answer);
 }
 
+/* ───────────────────────── Обратная связь (единый порядок ботов Vektor Sigma) ───────────────────────── */
+
+var FB_ASK_MARK = 'Напишите пожелание или замечание';
+var FB_ASK_DM = 'Напишите пожелание или замечание ответом на это сообщение или просто следующим сообщением — передам разработчику.';
+var FB_ASK_GROUP = 'Напишите пожелание или замечание ответом на это сообщение — передам разработчику.';
+var FB_THANKS_SENT = 'Спасибо, записал и передал разработчику. Появится ещё мысль — снова /feedback и текст.';
+var FB_THANKS = 'Спасибо, записал. Появится ещё мысль — снова /feedback и текст.';
+var FB_DEV_ONLY = 'Эта команда — для разработчика бота.';
+var FB_DEV_HELP = '/askfeedback [текст] — разослать всем просьбу оставить отзыв\n/feedbacks — последние 10 отзывов\n/feedback текст — оставить отзыв самому';
+
+function sheetWithHeader_(name, header) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(name) || ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(header);
+    sh.getRange(1, 1, 1, header.length).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+function fbSheet_() { return sheetWithHeader_('Отзывы', FB_HEADER); }
+function usersSheet_() { return sheetWithHeader_('Пользователи', USERS_HEADER); }
+
+/** Текст в ячейку: чтобы «=…», «+…», «-…» не превратились в формулу. */
+function cell_(v) { v = String(v === undefined || v === null ? '' : v); return /^[=+\-]/.test(v) ? "'" + v : v; }
+
+function nowYerevan_() { return Utilities.formatDate(new Date(), TZ, 'dd.MM.yyyy HH:mm'); }
+function personName_(u) { return [u.first_name, u.last_name].filter(Boolean).join(' ') || u.username || String(u.id); }
+
+/** «Название бота (@username)» — для сообщений разработчику и рассылки. */
+function botTitle_() {
+  var name = prop_('BOT_NAME'), title = prop_('BOT_TITLE');
+  if (!title || !name) {
+    var me = tg_('getMe', {});
+    if (me.ok) {
+      title = me.result.first_name || ''; name = me.result.username || name;
+      PropertiesService.getScriptProperties().setProperty('BOT_TITLE', title);
+      if (!prop_('BOT_NAME')) PropertiesService.getScriptProperties().setProperty('BOT_NAME', name);
+    }
+  }
+  return (title || 'Склад-бот') + (name ? ' (@' + name + ')' : '');
+}
+
+function setSetting_(name, value) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var st = ss.getSheetByName('Настройки');
+  if (!st) { nastroitTiho_(); st = ss.getSheetByName('Настройки'); }
+  var vals = st.getDataRange().getValues();
+  for (var i = 0; i < vals.length; i++) {
+    if (String(vals[i][0]).trim() === name) { st.getRange(i + 1, 2).setValue(cell_(value)); return; }
+  }
+  st.appendRow([name, cell_(value), '']);
+}
+function nastroitTiho_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var st = ss.getSheetByName('Настройки') || ss.insertSheet('Настройки');
+  if (st.getLastRow() === 0) st.appendRow(['Параметр', 'Значение', 'Пояснение']);
+}
+
+/** Список тех, кому бот отвечал: нужен для рассылки просьбы об отзыве. Не чаще раза в 6 часов на человека. */
+function noteUser_(msg, isPrivate) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var key = 'usr:' + msg.from.id + ':' + (isPrivate ? 1 : 0);
+    if (cache.get(key)) return;
+    cache.put(key, '1', 21600);
+    var sh = usersSheet_(), now = nowYerevan_();
+    var id = String(msg.from.id), name = cell_(personName_(msg.from)), uname = msg.from.username ? '@' + msg.from.username : '';
+    var vals = sh.getDataRange().getValues();
+    for (var i = 1; i < vals.length; i++) {
+      if (String(vals[i][0]) === id) {
+        var dm = (isPrivate || String(vals[i][3]) === 'да') ? 'да' : 'нет';
+        sh.getRange(i + 1, 2, 1, 3).setValues([[name, uname, dm]]);
+        sh.getRange(i + 1, 6).setValue(now);
+        return;
+      }
+    }
+    sh.appendRow([id, name, uname, isPrivate ? 'да' : 'нет', now, now]);
+  } catch (e) { Logger.log('noteUser_: ' + e); }
+}
+
+function mediaMark_(m) {
+  if (m.photo) return '[картинка]';
+  if (m.voice) return '[голосовое]';
+  if (m.video_note) return '[видеосообщение]';
+  if (m.video) return '[видео]';
+  if (m.animation) return '[гифка]';
+  if (m.audio) return '[аудио]';
+  if (m.document) return '[файл]';
+  if (m.sticker) return '[стикер]';
+  return '';
+}
+
+/** /dev в личке: записаться разработчиком, если он ещё не назначен. */
+function devCommand_(msg, cfg, isPrivate) {
+  if (!isPrivate) return send_(msg, 'Команда /dev работает в личке с ботом.');
+  var uid = String(msg.from.id);
+  if (cfg.dev && cfg.dev !== uid) return send_(msg, 'Разработчик у этого бота уже назначен.');
+  if (cfg.dev === uid) return send_(msg, 'Вы уже разработчик этого бота. Отзывы приходят сюда.\n\n' + FB_DEV_HELP);
+  setSetting_('Разработчик (ID в Telegram)', uid);
+  return send_(msg, 'Готово, вы записаны разработчиком этого бота. Отзывы буду присылать сюда.\n\n' + FB_DEV_HELP);
+}
+
+/** Отзыв: сначала сообщение разработчику, потом строка в таблице. Сбой одного не отменяет другое. */
+function feedbackFlow_(msg, cfg, body, isPrivate) {
+  var cache = CacheService.getScriptCache();
+  var waitKey = 'fbw:' + msg.chat.id + ':' + msg.from.id;
+  var mark = mediaMark_(msg);
+  var text = [String(body || '').slice(0, 3500), mark].filter(Boolean).join(' ');
+  if (!text) { // «/feedback» без текста — просим написать
+    if (isPrivate) cache.put(waitKey, '1', 600);
+    return send_(msg, isPrivate ? FB_ASK_DM : FB_ASK_GROUP);
+  }
+  cache.remove(waitKey);
+
+  var name = personName_(msg.from), uname = msg.from.username ? '@' + msg.from.username : '';
+  var chatName = isPrivate ? 'личка' : (msg.chat.title || 'чат');
+  var sent = false, saved = false, delivered = 'разработчик не назначен';
+  if (cfg.dev) {
+    var r = tg_('sendMessage', {
+      chat_id: cfg.dev, parse_mode: 'HTML', disable_web_page_preview: true,
+      text: '💬 <b>Отзыв</b> · ' + esc_(botTitle_()) + '\nОт: <b>' + esc_(name) + '</b>' + (uname ? ' ' + esc_(uname) : '') +
+        ' · ID <code>' + msg.from.id + '</code> · ' + esc_(chatName) + '\n\n' + esc_(text)
+    });
+    sent = !!r.ok;
+    if (sent && mark) tg_('forwardMessage', { chat_id: cfg.dev, from_chat_id: msg.chat.id, message_id: msg.message_id });
+    delivered = sent ? 'да' : 'нет';
+  }
+  try {
+    var sh = fbSheet_();
+    sh.insertRowAfter(1); // новые строки — сверху, под шапкой
+    sh.getRange(2, 1, 1, FB_HEADER.length).setValues([[nowYerevan_(), cell_(name), uname, String(msg.from.id), cell_(chatName), cell_(text), VERSION, delivered, '']]);
+    saved = true;
+  } catch (e) { Logger.log('Отзывы: ' + e); }
+
+  if (sent && saved) return send_(msg, FB_THANKS_SENT);
+  if (saved) return send_(msg, FB_THANKS);
+  if (sent) return send_(msg, 'Спасибо, передал разработчику. Появится ещё мысль — снова /feedback и текст.');
+  return send_(msg, 'Не получилось сохранить отзыв — попробуйте ещё раз чуть позже.');
+}
+
+/** /askfeedback [текст] — просьба оставить отзыв всем, кто писал боту в личку, и в рабочие чаты. */
+function askFeedback_(msg, cfg, custom) {
+  var cache = CacheService.getScriptCache();
+  if (cache.get('askfb')) return send_(msg, 'Просьбу уже разослал меньше двух минут назад.');
+  cache.put('askfb', '1', 120);
+
+  var text = '👋 Это бот <b>' + esc_(botTitle_()) + '</b>.\n' + (custom ? esc_(String(custom).slice(0, 1500)) + '\n' : '') +
+    '\nРазработчик просит обратную связь: что неудобно, что работает не так, что добавить или переделать.\n\n' +
+    'Напишите /feedback и своё пожелание одним сообщением, например:\n<code>/feedback хочу, чтобы бот …</code>\n\n' +
+    'Команда работает всегда: пришла мысль — сразу пишите. Всё попадает разработчику.';
+  var post = function (chatId) {
+    return !!tg_('sendMessage', { chat_id: chatId, text: text, parse_mode: 'HTML', disable_web_page_preview: true }).ok;
+  };
+
+  var dmAll = 0, dmOk = 0, failed = [];
+  usersSheet_().getDataRange().getValues().slice(1).forEach(function (r) {
+    var id = String(r[0]).trim();
+    if (!id || String(r[3]) !== 'да' || id === cfg.dev) return;
+    dmAll++;
+    if (post(id)) dmOk++; else failed.push(String(r[1] || id));
+  });
+  var chats = cfg.chats.filter(function (c) { return c.charAt(0) === '-'; }), chOk = 0;
+  chats.forEach(function (c) { if (post(c)) chOk++; else failed.push('чат ' + c); });
+
+  return send_(msg, 'Просьбу оставить отзыв разослал.\nВ личку: ' + dmOk + ' из ' + dmAll + '. В рабочие чаты: ' + chOk + ' из ' + chats.length + '.' +
+    (failed.length ? '\nНе дошло: ' + esc_(failed.join(', ')) + '.' : ''));
+}
+
+/** /feedbacks — последние 10 отзывов. */
+function lastFeedbacks_(msg) {
+  var rows = fbSheet_().getDataRange().getValues().slice(1, 11).filter(function (r) { return String(r[5] || '').trim(); });
+  if (!rows.length) return send_(msg, 'Отзывов пока нет.');
+  var out = rows.map(function (r) {
+    var when = r[0] instanceof Date ? Utilities.formatDate(r[0], TZ, 'dd.MM.yyyy HH:mm') : String(r[0]);
+    return '<b>' + esc_(when) + ' · ' + esc_(String(r[1])) + '</b> (' + esc_(String(r[4])) + ')\n' + esc_(String(r[5]).slice(0, 300));
+  });
+  return send_(msg, '<b>Последние отзывы</b>\n\n' + out.join('\n\n'));
+}
+
 function allowed_(msg, cfg) {
   var chatId = String(msg.chat.id), uid = String(msg.from.id);
   if (cfg.chats.indexOf(uid) >= 0) return true;     // человек из списка — в личке и в любом чате
@@ -300,7 +518,8 @@ function help_(isPrivate, bot) {
     '• заказы за вчера\n' +
     '• топ-10 товаров по продажам за ноябрь\n' +
     '• какие позиции Kraken закончились\n\n' +
-    (isPrivate ? 'Просто напишите вопрос.' : 'В чате: отметьте меня @' + bot + ', ответьте на моё сообщение или напишите /sklad и вопрос.');
+    (isPrivate ? 'Просто напишите вопрос.' : 'В чате: отметьте меня @' + bot + ', ответьте на моё сообщение или напишите /sklad и вопрос.') +
+    '\n\nПожелание или замечание разработчику: /feedback и текст.';
 }
 
 function status_(cfg) {
@@ -312,6 +531,7 @@ function status_(cfg) {
   } catch (e) { lines.push('МойСклад: ⚠️ ' + esc_(e.message)); }
   lines.push('Себестоимость и прибыль: ' + (cfg.showProfit ? 'открыты' : 'скрыты'));
   lines.push('Людей и чатов в настройке: ' + cfg.chats.length);
+  lines.push('Разработчик: ' + (cfg.dev ? 'назначен' : 'не назначен — напишите боту в личку /dev'));
   return lines.join('\n');
 }
 

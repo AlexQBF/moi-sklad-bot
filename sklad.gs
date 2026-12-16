@@ -10,7 +10,7 @@
  * Свойства скрипта: MS_TOKEN, OPENAI_KEY, BOT_TOKEN, RELAY_SECRET, WORKER_URL.
  */
 
-var VERSION = '1.2 · 7';
+var VERSION = '1.3 · 8';
 var MS = 'https://api.moysklad.ru/api/remap/1.2/';
 var TZ = 'Asia/Yerevan';
 var MS_TZ = 'Europe/Moscow';
@@ -566,7 +566,8 @@ function systemPrompt_(cfg, who) {
     '• Заказ покупателя в этой компании считается продажей. «Сколько заказов», «на какую сумму», «сколько заработали», «выручка» — считай по заказам покупателей: dokumenty, tip = customerorder, tolko_itogi = true. Статусы заказов не учитывай. «За всё время» — без дат.',
     '• «Заработали» по умолчанию — выручка (сумма заказов). Так и называй: «выручка». Если тебе доступна прибыль (prodazhi_*, считается по отгрузкам) — добавь её второй строкой.',
     '• B2C, B2B и другие — это группы клиентов. Заказы по группе: dokumenty с gruppa_klienta. Разбивка по группам, клиентам, дням или месяцам — параметр razbivka.',
-    '• Отчёты prodazhi_* считаются по отгрузкам, а не по заказам; используй их, когда спрашивают про продажи конкретных товаров, брендов или про прибыль.',
+    '• Отчёты prodazhi_* считаются по отгрузкам, а не по заказам; используй их, когда спрашивают про продажи конкретных товаров, брендов или про прибыль. В них можно отобрать одного клиента (klient_id) или группу (gruppa_klienta).',
+    '• «Минусовые», «убыточные» сделки, продажи ниже себестоимости, прибыль или маржа по каждой сделке — инструмент pribyl_po_sdelkam (сделка = отгрузка, себестоимость берётся на момент отгрузки). Не говори, что этого нельзя получить. «Все минусовые сделки» без периода — без дат и с tolko_ubytochnye = true; если сделок больше 30 — spisok_v_chat = true.',
     '• Тебе пишут только владельцы бизнеса: можно показывать любые данные МоегоСклада, которые удаётся прочитать.',
     '• Себестоимость и закупочная цена — разные числа. sebestoimost считает сам МойСклад по приёмкам (точнее); zakupochnaya_tsena — поле в карточке товара, заполняется руками и может быть пустым или старым. Называй себестоимость, закупочную добавляй, если она отличается. Оба числа и наценка есть в tovary; себестоимость проданного и прибыль — в prodazhi_*.',
     '• Долги и взаиморасчёты: попробуй ms_get report/counterparty (нужен модуль CRM). Если МойСклад ответил ошибкой доступа — скажи, что на текущем тарифе этот отчёт через API закрыт.',
@@ -629,13 +630,25 @@ function tools_() {
       date_from: DATE_FROM, date_to: DATE_TO,
       zapros: { type: 'string', description: 'Слова в названии или папке товара, чтобы сузить (например бренд)' },
       gruppirovat: { type: 'string', enum: ['tovar', 'papka'], description: 'papka — итоги по папкам (брендам) вместо отдельных товаров' },
+      klient_id: { type: 'string', description: 'Только продажи этому клиенту (id из kontragenty)' },
+      gruppa_klienta: { type: 'string', description: 'Только продажи клиентам этой группы, например b2c или b2b' },
       limit: { type: 'integer', description: 'По умолчанию 30, максимум 150' }
     }, ['date_from', 'date_to']),
     f('prodazhi_po_klientam', 'Отчёт по продажам в разрезе покупателей за период (по отгрузкам). Отсортирован по сумме продаж.', {
       date_from: DATE_FROM, date_to: DATE_TO,
       zapros: { type: 'string', description: 'Часть имени клиента, чтобы сузить' },
+      gruppa_klienta: { type: 'string', description: 'Только клиенты этой группы, например b2c или b2b' },
       limit: { type: 'integer', description: 'По умолчанию 30, максимум 150' }
     }, ['date_from', 'date_to']),
+    f('pribyl_po_sdelkam', 'Прибыль по каждой сделке (отгрузке): выручка, себестоимость на момент отгрузки, прибыль, маржа. Используй для вопросов про минусовые/убыточные сделки, продажи ниже себестоимости, самые прибыльные и самые невыгодные сделки, маржу по сделкам клиента. Возвращает итоги по всем сделкам периода и список сделок.', {
+      date_from: DATE_FROM, date_to: DATE_TO,
+      klient_id: { type: 'string', description: 'Только сделки этого клиента (id из kontragenty)' },
+      gruppa_klienta: { type: 'string', description: 'Только сделки клиентов этой группы, например b2c или b2b' },
+      tolko_ubytochnye: { type: 'boolean', description: 'true — только сделки с прибылью меньше нуля' },
+      sortirovka: { type: 'string', enum: ['ubytok', 'pribyl', 'data'], description: 'ubytok (по умолчанию) — сначала самые убыточные; pribyl — сначала самые прибыльные; data — сначала новые' },
+      spisok_v_chat: { type: 'boolean', description: 'true — полный список отобранных сделок скрипт сам отправит в чат отдельным сообщением; тебе вернутся итоги и первые сделки' },
+      limit: { type: 'integer', description: 'Сколько сделок вернуть, по умолчанию 30, максимум 100' }
+    }),
     f('svodka', 'Быстрые показатели МоегоСклада: продажи, заказы и деньги за сегодня, неделю или месяц.', {
       period: { type: 'string', enum: ['day', 'week', 'month'] }
     }, ['period']),
@@ -753,6 +766,7 @@ function runTool_(name, a, cfg) {
   else if (name === 'dokumenty') out = toolDokumenty_(a);
   else if (name === 'prodazhi_po_tovaram') out = toolProfit_('byproduct', a);
   else if (name === 'prodazhi_po_klientam') out = toolProfit_('bycounterparty', a);
+  else if (name === 'pribyl_po_sdelkam') out = cfg.showProfit ? toolDeals_(a) : { oshibka: 'Себестоимость и прибыль скрыты настройкой бота' };
   else if (name === 'svodka') out = toolSvodka_(a);
   else if (name === 'ms_get') out = toolRaw_(a);
   else throw new Error('Нет такого инструмента: ' + name);
@@ -1097,6 +1111,10 @@ function localDay_(moment) {
 function toolProfit_(kind, a) {
   if (!a.date_from || !a.date_to) throw new Error('Нужны date_from и date_to');
   var params = { momentFrom: toMs_(a.date_from, false), momentTo: toMs_(a.date_to, true), limit: 1000, offset: 0 };
+  var flt = [];
+  if (a.klient_id) flt.push('counterparty=' + MS + 'entity/counterparty/' + a.klient_id);
+  if (a.gruppa_klienta) flt.push('agentTag=' + a.gruppa_klienta);
+  if (flt.length) params.filter = flt.join(';');
   var rows = [];
   while (params.offset < 20000) {
     var j = msGet_('report/profit/' + kind, params);
@@ -1147,6 +1165,115 @@ function toolProfit_(kind, a) {
   var limit = lim_(a.limit, 30, 150);
   out.pokazano = Math.min(limit, list.length);
   out.stroki = list.slice(0, limit);
+  return out;
+}
+
+/* Прибыль по сделкам: отгрузки с себестоимостью позиций на момент отгрузки (fields=stock). */
+
+function fmtNum_(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' '); }
+
+function toolDeals_(a) {
+  var started = Date.now();
+  var filter = [];
+  if (a.klient_id) filter.push('agent=' + MS + 'entity/counterparty/' + a.klient_id);
+  if (a.date_from) filter.push('moment>=' + toMs_(a.date_from, false));
+  if (a.date_to) filter.push('moment<=' + toMs_(a.date_to, true));
+  var page = function (off) {
+    var p = { fields: 'stock', expand: 'positions,agent', limit: 100, offset: off, order: 'moment,desc' };
+    if (filter.length) p.filter = filter.join(';');
+    return p;
+  };
+
+  var MAX_DOCS = 3000;
+  var first = msGet_('entity/demand', page(0));
+  var total = (first.meta && first.meta.size) || 0;
+  var docs = (first.rows || []).slice(), offs = [], stopped = false;
+  for (var off = 100; off < total && off < MAX_DOCS; off += 100) offs.push(off);
+  for (var i = 0; i < offs.length; i += 4) {
+    if (Date.now() - started > 150000) { stopped = true; break; }
+    msFetchAll_(offs.slice(i, i + 4).map(function (o) { return { path: 'entity/demand', params: page(o) }; }))
+      .forEach(function (j) { docs = docs.concat(j.rows || []); });
+  }
+
+  // Названия товаров и их нынешняя себестоимость — из выгрузки номенклатуры.
+  var names = {}, curCost = {};
+  try { stockIndex_().rows.forEach(function (r) { names[r[0]] = r[1]; curCost[r[0]] = r[9] || 0; }); } catch (e) { /* без названий */ }
+
+  // В API не сказано, себестоимость в позиции — за единицу или за всю позицию. Определяем по данным:
+  // сравниваем с нынешней себестоимостью товара там, где в позиции больше одной штуки.
+  var voteUnit = 0, voteTotal = 0;
+  docs.forEach(function (d) {
+    ((d.positions && d.positions.rows) || []).forEach(function (p) {
+      var c = p.stock && p.stock.cost, q = p.quantity || 0;
+      var c0 = (curCost[idOf_(p.assortment && p.assortment.meta && p.assortment.meta.href)] || 0) * 100;
+      if (!(c > 0) || !(c0 > 0) || q < 2) return;
+      if (Math.abs(c - c0) <= Math.abs(c - c0 * q)) voteUnit++; else voteTotal++;
+    });
+  });
+  var perUnit = voteTotal <= voteUnit;
+
+  var wantTag = a.gruppa_klienta ? fold_(a.gruppa_klienta) : '';
+  var deals = [], sumRev = 0, sumCost = 0, noCost = 0, lossCount = 0, lossSum = 0;
+  docs.forEach(function (d) {
+    var tags = (d.agent && d.agent.tags) || [];
+    if (wantTag && !tags.some(function (t) { return fold_(t) === wantTag; })) return;
+    var rows = (d.positions && d.positions.rows) || [], cost = 0, pos = [];
+    rows.forEach(function (p) {
+      var q = p.quantity || 0, c = p.stock && p.stock.cost;
+      var rev = q * (p.price || 0) * (1 - (p.discount || 0) / 100);
+      if (!(c > 0)) { noCost++; c = 0; }
+      var pc = perUnit ? c * q : c;
+      cost += pc;
+      pos.push({ id: idOf_(p.assortment && p.assortment.meta && p.assortment.meta.href), q: q, rev: rev, cost: pc });
+    });
+    var rev = d.sum || 0, profit = rev - cost;
+    var size = d.positions && d.positions.meta && d.positions.meta.size;
+    var deal = { nomer: d.name, moment: d.moment, klient: (d.agent && d.agent.name) || '', rev: rev, cost: cost, profit: profit, pos: pos, partial: size > rows.length };
+    sumRev += rev; sumCost += cost;
+    if (profit < 0) { lossCount++; lossSum += profit; }
+    deals.push(deal);
+  });
+
+  var picked = a.tolko_ubytochnye ? deals.filter(function (x) { return x.profit < 0; }) : deals.slice();
+  if (a.sortirovka === 'pribyl') picked.sort(function (x, y) { return y.profit - x.profit; });
+  else if (a.sortirovka === 'data') picked.sort(function (x, y) { return x.moment < y.moment ? 1 : -1; });
+  else picked.sort(function (x, y) { return x.profit - y.profit; });
+
+  var out = {
+    period: (a.date_from || 'с начала') + ' — ' + (a.date_to || 'по сейчас'),
+    poyasnenie: 'Сделка = отгрузка. Выручка — сумма отгрузки, себестоимость — на момент отгрузки, всё в драмах',
+    sdelok: deals.length, vyruchka: money_(sumRev), sebestoimost: money_(sumCost), pribyl: money_(sumRev - sumCost),
+    marzha_pct: sumRev ? Math.round((sumRev - sumCost) / sumRev * 1000) / 10 : 0,
+    ubytochnyh_sdelok: lossCount, summa_ubytka: money_(-lossSum),
+    sebest_v_dannyh: (voteUnit + voteTotal) ? (perUnit ? 'за единицу' : 'за всю позицию') + ' (определено по ' + (voteUnit + voteTotal) + ' позициям)' : 'не удалось проверить, принято «за единицу»'
+  };
+  if (a.gruppa_klienta) out.gruppa_klienta = a.gruppa_klienta;
+  if (noCost) out.pozitsiy_bez_sebest = noCost + ' — у них себестоимость в МоёмСкладе нулевая или не указана, в расчёте они идут с нулевой себестоимостью';
+  if (total > docs.length) out.obrezano = 'Всего отгрузок ' + total + ', просмотрены последние ' + docs.length + (stopped ? ' (не хватило времени)' : '') + ' — сузь период';
+
+  var view = function (x) {
+    var o = { nomer: x.nomer, data: fromMs_(x.moment), klient: x.klient, vyruchka: money_(x.rev), sebestoimost: money_(x.cost), pribyl: money_(x.profit) };
+    if (x.rev) o.marzha_pct = Math.round(x.profit / x.rev * 1000) / 10;
+    if (x.partial) o.nepolnyi = 'в отгрузке больше 100 позиций, посчитаны первые 100';
+    var worst = x.pos.filter(function (p) { return p.rev - p.cost < 0; }).sort(function (p, q) { return (p.rev - p.cost) - (q.rev - q.cost); }).slice(0, 3);
+    if (worst.length) o.pozitsii_v_minus = worst.map(function (p) {
+      return { tovar: names[p.id] || '?', kol: p.q, tsena_prodazhi: p.q ? money_(p.rev / p.q) : 0, sebest_ed: p.q ? money_(p.cost / p.q) : 0, pribyl: money_(p.rev - p.cost) };
+    });
+    return o;
+  };
+
+  if (a.spisok_v_chat && picked.length) {
+    var lines = picked.slice(0, 300).map(function (x) {
+      return '• №' + x.nomer + ' · ' + fromMs_(x.moment).slice(0, 10) + ' · ' + (x.klient || 'без клиента') + ' — выручка ' + fmtNum_(x.rev / 100) +
+        ', себест. ' + fmtNum_(x.cost / 100) + ', ' + (x.profit < 0 ? 'убыток ' : 'прибыль ') + fmtNum_(Math.abs(x.profit) / 100) + ' ֏';
+    });
+    EXTRA.push((a.tolko_ubytochnye ? 'Убыточные сделки' : 'Сделки') + ' · ' + out.period + '\nВсего в списке: ' + picked.length + '\n\n' + lines.join('\n') +
+      (picked.length > 300 ? '\n… и ещё ' + (picked.length - 300) + ' — сузьте период' : ''));
+    out.spisok = 'Полный список (' + picked.length + ' сделок) будет отправлен в чат отдельным сообщением сразу после твоего ответа. Не перечисляй его целиком: назови итоги и 3–5 самых заметных сделок.';
+  }
+  var limit = lim_(a.limit, a.spisok_v_chat ? 10 : 30, 100);
+  out.otobrano = picked.length; out.pokazano = Math.min(limit, picked.length);
+  out.sdelki = picked.slice(0, limit).map(view);
   return out;
 }
 
@@ -1248,10 +1375,15 @@ function msGet_(path, params) {
 
 /** Несколько запросов одновременно; неудачные повторяются по одному. */
 function msFetchAll_(list) {
-  var resps = UrlFetchApp.fetchAll(list.map(function (x) { return msRequest_(x.path, x.params); }));
-  return resps.map(function (r, i) {
-    try { return msParse_(r); } catch (e) { return msGet_(list[i].path, list[i].params); }
-  });
+  var out = [];
+  for (var from = 0; from < list.length; from += 4) { // МойСклад разрешает не больше 5 запросов одновременно
+    var part = list.slice(from, from + 4);
+    var resps = UrlFetchApp.fetchAll(part.map(function (x) { return msRequest_(x.path, x.params); }));
+    resps.forEach(function (r, i) {
+      try { out.push(msParse_(r)); } catch (e) { out.push(msGet_(part[i].path, part[i].params)); }
+    });
+  }
+  return out;
 }
 
 /** Дата Еревана → время МоегоСклада (московское). */

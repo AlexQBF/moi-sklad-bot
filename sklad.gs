@@ -10,7 +10,7 @@
  * Свойства скрипта: MS_TOKEN, OPENAI_KEY, BOT_TOKEN, RELAY_SECRET, WORKER_URL.
  */
 
-var VERSION = '1.4 · 10';
+var VERSION = '1.5 · 11';
 var MS = 'https://api.moysklad.ru/api/remap/1.2/';
 var TZ = 'Asia/Yerevan';
 var MS_TZ = 'Europe/Moscow';
@@ -26,6 +26,8 @@ var TOKEN_BUDGET = 800000;    // входных токенов на вопрос
 var MAX_OUTPUT_TOKENS = 16000;// потолок ответа и рассуждений ИИ за один шаг
 var USAGE = { inp: 0, cached: 0, out: 0, calls: 0, chars: 0 }; // расход текущего вопроса
 var EXTRA = [];              // сообщения, которые скрипт отправит сам после ответа ИИ (длинные списки)
+var NOTES = [];              // расхождения в данных МоегоСклада, замеченные за вопрос: идут в «Журнал» и разработчику
+var PRICE_CHECK_MAX = 12;    // у скольких товаров без цены за один запрос перечитывать карточку
 var OWN_BRANDS = 'Deus, Хулиган, Spectrum, Kraken, Satyr, Original Virginia, Morpheus';
 
 var SETTINGS = [
@@ -297,6 +299,7 @@ function handleUpdate_(update) {
     return send_(msg, 'Дневной лимит бота исчерпан (' + fmtNum_(cfg.dayLimit) + ' токенов). Завтра снова отвечу. Лимит меняется в настройке «Дневной лимит токенов».');
   }
   EXTRA = [];
+  NOTES = [];
   USAGE = { inp: 0, cached: 0, out: 0, calls: 0, chars: 0 };
   var started = Date.now();
   var who = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ') || msg.from.username || String(msg.from.id);
@@ -323,6 +326,16 @@ function handleUpdate_(update) {
   EXTRA.forEach(function (text) {
     chunks_(text, 3800).forEach(function (p) { tg_('sendMessage', { chat_id: msg.chat.id, text: p, disable_web_page_preview: true }); });
   });
+  if (NOTES.length) {
+    used = used.concat(NOTES);
+    // Разработчику — сразу, но не чаще раза в полчаса: это улика, по которой видно, на чьей стороне сбой.
+    var noteCache = CacheService.getScriptCache();
+    if (cfg.dev && !noteCache.get('note_dm')) {
+      noteCache.put('note_dm', '1', 1800);
+      tg_('sendMessage', { chat_id: cfg.dev, disable_web_page_preview: true,
+        text: ('⚠️ ' + botTitle_() + ': данные МоегоСклада разошлись, бот исправил ответ сам.\nВопрос (' + who + '): ' + question.slice(0, 200) + '\n\n' + NOTES.join('\n')).slice(0, 3900) });
+    }
+  }
   var usd = costUsd_(cfg);
   var before = dayUsage_().tok;
   dayAdd_(USAGE.inp + USAGE.out, usd);
@@ -564,6 +577,13 @@ function status_(cfg) {
   lines.push('Себестоимость и прибыль: ' + (cfg.showProfit ? 'открыты' : 'скрыты'));
   lines.push('Людей и чатов в настройке: ' + cfg.chats.length);
   lines.push('Разработчик: ' + (cfg.dev ? 'назначен' : 'не назначен — напишите боту в личку /dev'));
+  try {
+    var ix = cacheGetBig_('stock3');
+    if (ix && ix.info) {
+      lines.push('Выгрузка товаров на ' + Utilities.formatDate(new Date(ix.at), TZ, 'HH:mm') + ': позиций ' + ix.rows.length + ', без цены продажи ' + ix.info.noPrice +
+        ', остаток ' + (ix.info.listStock ? 'из списка товаров' : 'из отчёта (список товаров остатки не отдал)') + (ix.info.stockDiff ? ', расхождений с отчётом ' + ix.info.stockDiff : ''));
+    }
+  } catch (eIx) { /* нет выгрузки — нечего показывать */ }
   var day = dayUsage_();
   lines.push('Сегодня: вопросов ' + day.q + ', токенов ' + fmtNum_(day.tok) + (cfg.dayLimit ? ' из ' + fmtNum_(cfg.dayLimit) : ' (без лимита)') + ', ≈ $' + day.usd.toFixed(2));
   return lines.join('\n');
@@ -582,6 +602,9 @@ function systemPrompt_(cfg, who) {
     '• Товаров около 3300, бренд записан только в папке товара (путь папки), папки устроены неровно. Фасовка (25 г, 100 г, 200 г, 250 г…) — часть названия товара, каждая фасовка — отдельный товар.',
     '• Названия брендов и вкусов могут быть написаны латиницей или кириллицей. Если поиск ничего не дал — попробуй другое написание (Deus / Деус), синоним вкуса или более короткий запрос, прежде чем отвечать «нет».',
     '• Складов несколько; остаток по умолчанию называй суммарно и, если их больше одного, по складам.',
+    '• Ищи товар по словам из самого вопроса, в той форме, как спросили («средство для очистки» → запрос «средство очистки»): инструмент сам найдёт другие формы слова. Не подменяй слова человека своим вариантом названия.',
+    '• Если у товара стоит tseny_istochnik — цена взята прямо из карточки, называй её как обычную. Если стоит tseny_net — передай эту причину своими словами и назови время данных; не пиши просто «цена не указана».',
+    '• Когда отвечаешь, что товара нет, остаток нулевой или цена пустая, добавляй, на какое время данные (dannye_na). Если человек возражает, что в МоёмСкладе иначе, — перечитай с obnovit = true и ответь заново.',
     '• Свои бренды магазина: ' + OWN_BRANDS + '.',
     '• Валюта — армянский драм, пиши «֏». Суммы в инструментах уже в драмах.',
     '• Клиенты в базе заведены неаккуратно: один человек может быть под разными именами. Если нашлось несколько похожих — перечисли и спроси, кто нужен, либо покажи по всем.',
@@ -632,6 +655,7 @@ function tools_() {
       sklad: { type: 'string', description: 'Часть названия склада, если нужен один склад' },
       gruppirovat: { type: 'string', enum: ['net', 'papka', 'papka_verh'], description: 'papka — вместо списка товаров итоги по папкам (позиций и штук); papka_verh — итоги по разделам верхнего уровня' },
       spisok_v_chat: { type: 'boolean', description: 'true — полный список найденных позиций «название — количество» скрипт сам отправит в чат отдельным сообщением; тебе вернутся только итоги' },
+      obnovit: { type: 'boolean', description: 'true — заново считать товары из МоегоСклада, не пользуясь выгрузкой 10-минутной давности. Ставь, когда просят обновить или перепроверить, сомневаются в остатке или цене, или говорят, что в МоёмСкладе иначе' },
       limit: { type: 'integer', description: 'Сколько товаров вернуть, по умолчанию 40, максимум 150' }
     }),
     f('kontragenty', 'Поиск клиентов (контрагентов) по имени, телефону, почте. Возвращает id, имя, контакты, группы, сумму продаж.', {
@@ -881,12 +905,21 @@ var ALIASES = [
   ['малина', 'raspberry'], ['клубника', 'strawberry'], ['вишня', 'cherry'], ['лимон', 'lemon'], ['манго', 'mango'],
   ['персик', 'peach'], ['арбуз', 'watermelon'], ['дыня', 'melon'], ['виноград', 'grape'], ['яблоко', 'apple'],
   ['апельсин', 'orange'], ['грейпфрут', 'grapefruit'], ['мята', 'mint'], ['черника', 'blueberry'], ['ананас', 'pineapple'],
-  ['банан', 'banana'], ['кокос', 'coconut'], ['лайм', 'lime'], ['груша', 'pear'], ['маракуйя', 'passion'], ['кола', 'cola']
+  ['банан', 'banana'], ['кокос', 'coconut'], ['лайм', 'lime'], ['груша', 'pear'], ['маракуйя', 'passion'], ['кола', 'cola'],
+  // товары не про вкус: формы слова, которые не сводятся к одному корню простым правилом
+  ['очистки', 'очистка', 'чистки', 'чистка', 'чистящ', 'чистящее', 'cleaner'], ['уголь', 'угли', 'угля', 'углей', 'coal'], ['чаша', 'чаши', 'чашу', 'чаш', 'bowl']
 ].map(function (g) { return g.map(function (w) { return fold_(w); }); });
+
+/** Служебные слова в запросе не ищем: «средство для чистки» = «средство» + «чистки». */
+// Однобуквенные предлоги (с, в, к, у) не трогаем: после fold_ они совпадают с латинскими c, b, k, y, а это может быть часть названия.
+var STOP_WORDS = ['для', 'и', 'на', 'со', 'во', 'по', 'от', 'из', 'за', 'или', 'же', 'ли'].map(function (w) { return fold_(w); });
 
 /** Запрос → список слов; каждое слово — набор равнозначных написаний. */
 function tokens_(q) {
-  return fold_(q).split(' ').filter(Boolean).map(function (t) {
+  var words = fold_(q).split(' ').filter(Boolean);
+  var meaning = words.filter(function (t) { return STOP_WORDS.indexOf(t) < 0; });
+  if (meaning.length) words = meaning;
+  return words.map(function (t) {
     for (var i = 0; i < ALIASES.length; i++) if (ALIASES[i].indexOf(t) >= 0) return ALIASES[i];
     return [t];
   });
@@ -899,11 +932,148 @@ function matchCount_(hay, toks) {
   return n;
 }
 
+/* Совпадение по корню слова: «очистки», «чистки», «чистящее» — один корень.
+   Работает на словах после fold_, поэтому окончания и приставки тоже переведены в тот же вид. */
+function lk_(s) { return s.replace(/[авекмнорстух]/g, function (c) { return LOOK[c]; }); }
+var CYR_LETTER = /[бгджзийлпфцчшщъыьэюя]/; // буквы, которых нет в латинице: по ним узнаём русское слово
+var byLen_ = function (a, b) { return b.length - a.length; };
+var SUF_END = ['иями', 'ями', 'ами', 'ого', 'его', 'ому', 'ему', 'ыми', 'ими', 'ая', 'яя', 'ое', 'ее', 'ые', 'ие', 'ый', 'ий', 'ой', 'ую', 'юю', 'ых', 'их',
+  'ым', 'им', 'ом', 'ем', 'ов', 'ев', 'ей', 'ам', 'ям', 'ах', 'ях', 'ою', 'ею', 'ию', 'ья', 'ье', 'ьи', 'а', 'я', 'о', 'е', 'ы', 'и', 'у', 'ю', 'ь', 'й'].map(lk_).sort(byLen_);
+var SUF_FORM = ['ящ', 'ущ', 'ющ', 'ащ', 'ов', 'ев'].map(lk_).sort(byLen_);
+var PREFIXES = ['пере', 'при', 'про', 'раз', 'рас', 'под', 'над', 'вы', 'за', 'на', 'по', 'от', 'об', 'до', 'из', 'ис', 'о', 'у', 'с'].map(lk_).sort(byLen_);
+var ROOT_MEMO = {};
+
+/** Слово → основы для сравнения (с приставкой и без). Пусто — слово сравнивается только буква в букву. */
+function rootCands_(w) {
+  var memo = ROOT_MEMO[w];
+  if (memo) return memo;
+  var out = [], i;
+  if (w.length >= 4 && /^[a-zа-я]+$/.test(w)) {
+    var stem = w;
+    if (CYR_LETTER.test(w)) {
+      for (i = 0; i < SUF_END.length; i++) {
+        if (stem.length - SUF_END[i].length >= 3 && stem.slice(-SUF_END[i].length) === SUF_END[i]) { stem = stem.slice(0, -SUF_END[i].length); break; }
+      }
+      for (i = 0; i < SUF_FORM.length; i++) {
+        if (stem.length - SUF_FORM[i].length >= 4 && stem.slice(-SUF_FORM[i].length) === SUF_FORM[i]) { stem = stem.slice(0, -SUF_FORM[i].length); break; }
+      }
+      if (stem.length >= 4) {
+        out.push(stem);
+        for (i = 0; i < PREFIXES.length; i++) {
+          if (stem.length - PREFIXES[i].length >= 4 && stem.indexOf(PREFIXES[i]) === 0) { out.push(stem.slice(PREFIXES[i].length)); break; }
+        }
+      }
+    } else {
+      // латинское слово: только множественное число (berries → berry, bowls → bowl)
+      if (stem.length > 5 && stem.slice(-3) === 'ies') stem = stem.slice(0, -3) + 'y';
+      else if (stem.length > 4 && stem.slice(-1) === 's' && stem.slice(-2) !== 'ss') stem = stem.slice(0, -1);
+      out.push(stem);
+    }
+  }
+  ROOT_MEMO[w] = out;
+  return out;
+}
+/** Две основы — один корень: общее начало не короче 4 букв, почти вся более короткая основа и короткий хвост у длинной. */
+function sameRoot_(a, b) {
+  var n = Math.min(a.length, b.length), cp = 0;
+  while (cp < n && a.charCodeAt(cp) === b.charCodeAt(cp)) cp++;
+  if (cp < 4 || cp < Math.ceil(0.85 * n)) return false;
+  // Хвост после общего начала должен быть коротким: «чист|к» — да, «черн|ик» (черника и чёрная) — нет.
+  return Math.max(a.length, b.length) - cp <= Math.max(1, Math.floor(cp / 3));
+}
+function rootHit_(alts, words) {
+  for (var k = 0; k < alts.length; k++) {
+    var A = rootCands_(alts[k]);
+    if (!A.length) continue;
+    for (var w = 0; w < words.length; w++) {
+      var B = rootCands_(words[w]);
+      for (var x = 0; x < A.length; x++) for (var y = 0; y < B.length; y++) if (sameRoot_(A[x], B[y])) return true;
+    }
+  }
+  return false;
+}
+/** Сколько слов запроса нашлось в товаре: [буква в букву, с учётом корня]. */
+function matchInfo_(hay, toks) {
+  var exact = 0, any = 0, words = null;
+  for (var i = 0; i < toks.length; i++) {
+    var hit = false;
+    for (var k = 0; k < toks[i].length; k++) if (hay.indexOf(toks[i][k]) >= 0) { hit = true; break; }
+    if (hit) { exact++; any++; continue; }
+    if (!words) words = hay.split(' ');
+    if (rootHit_(toks[i], words)) any++;
+  }
+  return [exact, any];
+}
+
+/* Перепроверка пустой цены по карточке товара. */
+
+/** Запросы, которым разрешено не получиться: неудачный даёт null. */
+function msFetchAllSafe_(list) {
+  var out = [];
+  for (var from = 0; from < list.length; from += 4) {
+    var part = list.slice(from, from + 4), resps = null;
+    try { resps = UrlFetchApp.fetchAll(part.map(function (x) { return msRequest_(x.path, x.params); })); } catch (e) { resps = null; }
+    part.forEach(function (x, i) {
+      try { out.push(msParse_(resps[i])); }
+      catch (e) { try { out.push(msGet_(x.path, x.params)); } catch (e2) { out.push(null); } }
+    });
+  }
+  return out;
+}
+function pricesOf_(entity) {
+  var res = {}, n = 0;
+  ((entity && entity.salePrices) || []).forEach(function (sp) {
+    if (!sp.value) return;
+    res[(sp.priceType && sp.priceType.name) || 'Цена'] = money_(sp.value); n++;
+  });
+  return n ? res : null;
+}
+var CARD_TYPES = ['product', 'service', 'bundle', 'variant'];
+
+/**
+ * entries — [{r: строка выгрузки, o: то, что увидит ИИ}] для товаров, у которых в выгрузке нет цен.
+ * Перечитывает карточки; если цена в карточке есть — отдаёт её и записывает расхождение.
+ */
+function verifyPrices_(idx, entries) {
+  if (!entries.length) return;
+  var at = Utilities.formatDate(new Date(idx.at), TZ, 'HH:mm');
+  var check = entries.slice(0, PRICE_CHECK_MAX);
+  entries.slice(PRICE_CHECK_MAX).forEach(function (e) { e.o.tseny_net = 'в выгрузке на ' + at + ' цен нет; карточка не перечитывалась — спроси про этот товар отдельно'; });
+  var cards = msFetchAllSafe_(check.map(function (e) {
+    return { path: 'entity/' + (CARD_TYPES.indexOf(e.r[10]) >= 0 ? e.r[10] : 'product') + '/' + e.r[0], params: {} };
+  }));
+  var found = [];
+  check.forEach(function (e, i) {
+    var card = cards[i];
+    if (!card) { e.o.tseny_net = 'в выгрузке на ' + at + ' цен нет; карточку товара перечитать не удалось'; return; }
+    var pr = pricesOf_(card);
+    if (!pr) { e.o.tseny_net = 'цены продажи не указаны и в самой карточке товара (проверено сейчас)'; return; }
+    e.o.tseny = pr;
+    e.o.tseny_istochnik = 'карточка товара (в общей выгрузке на ' + at + ' цен у этого товара не было)';
+    if (e.r[9]) { e.o.natsenka_k_sebest_pct = {}; Object.keys(pr).forEach(function (k) { e.o.natsenka_k_sebest_pct[k] = Math.round((pr[k] / e.r[9] - 1) * 100); }); }
+    found.push({ e: e, pr: pr, updated: card.updated ? fromMs_(card.updated) : '?' });
+  });
+  if (!found.length) return;
+
+  // Улика: что общий список отдаёт по этим товарам прямо сейчас.
+  var nowList = {};
+  try {
+    var j = msGet_('entity/assortment', { filter: found.map(function (f) { return 'id=' + f.e.r[0]; }).join(';'), limit: 100 });
+    (j.rows || []).forEach(function (p) { nowList[p.id] = pricesOf_(p) ? 'цены есть' : 'цен нет'; });
+  } catch (err) { /* без улики */ }
+  found.forEach(function (f) {
+    NOTES.push('⚠ расхождение цен: «' + f.e.r[1] + '» — в выгрузке на ' + at + ' цен нет; в карточке: ' +
+      Object.keys(f.pr).map(function (k) { return k + ' ' + f.pr[k]; }).join(', ') + '; карточка изменена ' + f.updated +
+      '; общий список сейчас: ' + (nowList[f.e.r[0]] || 'не проверен'));
+  });
+  try { CacheService.getScriptCache().remove('stock3:n'); } catch (err2) { /* следующая выгрузка и так будет новой через 10 минут */ }
+}
+
 /* Товары и остатки: вся номенклатура одной выгрузкой, запоминается на 10 минут. */
 
-function stockIndex_() {
-  var cached = cacheGetBig_('stock2');
-  if (cached) return cached;
+function stockIndex_(force) {
+  var cached = cacheGetBig_('stock3');
+  if (cached && (!force || Date.now() - cached.at < 60000)) return cached; // «обнови» — не чаще раза в минуту
 
   var first = msFetchAll_([
     { path: 'entity/assortment', params: { limit: 1000, offset: 0 } },
@@ -925,7 +1095,13 @@ function stockIndex_() {
     else byStoreRows = byStoreRows.concat(j.rows || []);
   });
   var costs = {}; // себестоимость единицы, как её считает МойСклад
-  allRows.forEach(function (r) { var id = idOf_(r.meta && r.meta.href); if (id && r.price) costs[id] = money_(r.price); });
+  var repStock = {}; // остаток и резерв из отчёта — на случай, если список товаров перестанет их отдавать
+  allRows.forEach(function (r) {
+    var id = idOf_(r.meta && r.meta.href);
+    if (!id) return;
+    if (r.price) costs[id] = money_(r.price);
+    repStock[id] = [r.stock || 0, r.reserve || 0];
+  });
 
   var stores = [], storeIdx = {}, per = {};
   byStoreRows.forEach(function (r) {
@@ -938,7 +1114,7 @@ function stockIndex_() {
     });
   });
 
-  var prices = [], priceIdx = {};
+  var prices = [], priceIdx = {}, noPrice = 0, stockDiff = 0, listStockSeen = false;
   var rows = items.map(function (p) {
     var pr = [];
     (p.salePrices || []).forEach(function (sp) {
@@ -946,19 +1122,24 @@ function stockIndex_() {
       if (priceIdx[n] === undefined) { priceIdx[n] = prices.length; prices.push(n); }
       if (sp.value) pr.push([priceIdx[n], money_(sp.value)]);
     });
-    // [id, название, папка, код/артикул, остаток, резерв, цены, по складам, закупочная, себестоимость]
-    return [p.id, p.name || '', p.pathName || '', [p.code, p.article].filter(Boolean).join(' '), p.stock || 0, p.reserve || 0, pr, per[p.id] || [],
-      (p.buyPrice && p.buyPrice.value) ? money_(p.buyPrice.value) : 0, costs[p.id] || 0];
+    var listHasStock = p.stock !== undefined && p.stock !== null, rep = repStock[p.id];
+    if (listHasStock) listStockSeen = true;
+    if (listHasStock && rep && rep[0] !== p.stock) stockDiff++;
+    var stock = listHasStock ? p.stock : (rep ? rep[0] : 0), reserve = listHasStock ? (p.reserve || 0) : (rep ? rep[1] : 0);
+    if (!pr.length) noPrice++;
+    // [id, название, папка, код/артикул, остаток, резерв, цены, по складам, закупочная, себестоимость, тип]
+    return [p.id, p.name || '', p.pathName || '', [p.code, p.article].filter(Boolean).join(' '), stock || 0, reserve || 0, pr, per[p.id] || [],
+      (p.buyPrice && p.buyPrice.value) ? money_(p.buyPrice.value) : 0, costs[p.id] || 0, (p.meta && p.meta.type) || 'product'];
   });
 
-  var idx = { at: Date.now(), stores: stores, prices: prices, rows: rows };
-  cachePutBig_('stock2', idx, STOCK_TTL);
+  var idx = { at: Date.now(), stores: stores, prices: prices, rows: rows, info: { noPrice: noPrice, stockDiff: stockDiff, listStock: listStockSeen } };
+  cachePutBig_('stock3', idx, STOCK_TTL);
   return idx;
 }
 
 function toolTovary_(a) {
-  var idx = stockIndex_();
-  var toks = tokens_(a.zapros);
+  var idx = stockIndex_(!!a.obnovit);
+  var toks = tokens_(a.zapros), T = toks.length;
   var onlyStock = a.tolko_v_nalichii !== false && !a.tolko_zakonchilis;
   var storeNo = -1;
   if (a.sklad) {
@@ -967,28 +1148,35 @@ function toolTovary_(a) {
     if (storeNo < 0) return { oshibka: 'Склад не найден', sklady: idx.stores };
   }
 
-  var scored = [], best = 0;
+  // Для каждого товара: сколько слов запроса совпало буква в букву и сколько — с учётом корня слова.
+  var scored = [], bestExact = 0, bestAny = 0;
   idx.rows.forEach(function (r) {
-    var n = toks.length ? matchCount_(fold_(r[1] + ' ' + r[2] + ' ' + r[3]), toks) : 0;
-    if (toks.length && n === 0) return;
-    if (n > best) best = n;
-    scored.push([n, r]);
+    var m = T ? matchInfo_(fold_(r[1] + ' ' + r[2] + ' ' + r[3]), toks) : [0, 0];
+    if (T && m[1] === 0) return;
+    if (m[0] > bestExact) bestExact = m[0];
+    if (m[1] > bestAny) bestAny = m[1];
+    scored.push([m[0], m[1], r]);
   });
-  var strict = best === toks.length;
-  var need = toks.length ? Math.max(1, best) : 0; // точного совпадения нет — берём товары, где совпало больше всего слов
-  var hits = [];
+  // exact — есть товары со всеми словами буква в букву (как раньше); root — все слова совпали только по корню;
+  // partial — совпала часть слов, берём товары, где совпало больше всего.
+  var mode = !T ? 'all' : bestExact === T ? 'exact' : bestAny === T ? 'root' : 'partial';
+  var hits = [], similar = [];
   scored.forEach(function (x) {
-    if (x[0] < need) return;
-    var r = x[1], stock = r[4], reserve = r[5];
+    var main = mode === 'all' || (mode === 'exact' ? x[0] === T : mode === 'root' ? x[1] === T : x[1] >= Math.max(1, bestAny));
+    var extra = !main && mode === 'exact' && x[1] === T; // те же слова, но в другой форме: «чистящ» → «для чистки»
+    if (!main && !extra) return;
+    var r = x[2], stock = r[4], reserve = r[5];
     if (storeNo >= 0) {
       stock = 0; reserve = 0;
       r[7].forEach(function (s) { if (s[0] === storeNo) { stock = s[1]; reserve = s[2]; } });
     }
     if (onlyStock && !(stock > 0)) return;
     if (a.tolko_zakonchilis && stock > 0) return;
-    hits.push({ n: x[0], r: r, stock: stock, reserve: reserve });
+    (main ? hits : similar).push({ n: x[1], e: x[0], r: r, stock: stock, reserve: reserve });
   });
-  hits.sort(function (x, y) { return (y.n - x.n) || (y.stock - x.stock); });
+  var byScore = function (x, y) { return (y.n - x.n) || (y.e - x.e) || (y.stock - x.stock); };
+  hits.sort(byScore); similar.sort(byScore);
+  similar = similar.slice(0, 8);
 
   var units = 0, costSum = 0, saleSum = {};
   hits.forEach(function (h) {
@@ -1002,7 +1190,8 @@ function toolTovary_(a) {
     sebest_ostatka: Math.round(costSum), stoimost_ostatka_po_tsenam: {}
   };
   Object.keys(saleSum).forEach(function (n) { out.stoimost_ostatka_po_tsenam[n] = Math.round(saleSum[n]); });
-  if (toks.length && !strict && hits.length) out.netochno = 'Точного совпадения по всем словам нет, показаны похожие';
+  if (mode === 'root' && hits.length) out.netochno = 'Буква в букву таких слов в названиях нет. Показаны товары, где слова запроса совпали по корню (например «очистки» — «чистки», «чистящее»). Проверь по смыслу, что это то, о чём спрашивают';
+  if (mode === 'partial' && hits.length) out.netochno = 'Точного совпадения по всем словам нет, показаны похожие';
   if (storeNo >= 0) out.sklad = idx.stores[storeNo];
 
   if (a.spisok_v_chat && hits.length) {
@@ -1013,6 +1202,10 @@ function toolTovary_(a) {
     EXTRA.push(title + lines.slice(0, 400).join('\n') + (lines.length > 400 ? '\n… и ещё ' + (lines.length - 400) + ' поз. — сузьте запрос (бренд, линейка, фасовка)' : ''));
     out.spisok = 'Полный список (' + hits.length + ' позиций: название — количество) будет отправлен в чат отдельным сообщением сразу после твоего ответа. Не перечисляй позиции, назови только итог.';
     out.primery = hits.slice(0, 5).map(function (h) { return h.r[1] + ' — ' + h.stock; });
+    if (similar.length) {
+      out.pohozhie_po_kornyu = similar.map(function (h) { return h.r[1] + ' — ' + h.stock; });
+      out.pohozhie_poyasnenie = 'Этих товаров в отправляемом списке нет: в их названии те же слова в другой форме. Если по смыслу это то же, о чём спрашивают, — назови их в своём ответе сам';
+    }
     return out;
   }
 
@@ -1029,11 +1222,11 @@ function toolTovary_(a) {
     return out;
   }
 
-  var limit = lim_(a.limit, 40, 150);
-  out.pokazano = Math.min(limit, hits.length);
-  out.tovary = hits.slice(0, limit).map(function (h) {
+  var noPrices = [];
+  var describe = function (h) {
     var r = h.r, o = { nazvanie: r[1], papka: r[2], ostatok: h.stock, rezerv: h.reserve, dostupno: h.stock - h.reserve };
     if (r[6].length) { o.tseny = {}; r[6].forEach(function (p) { o.tseny[idx.prices[p[0]]] = p[1]; }); }
+    else noPrices.push({ r: r, o: o });
     if (r[9]) {
       o.sebestoimost = r[9];
       if (r[6].length) { o.natsenka_k_sebest_pct = {}; r[6].forEach(function (p) { o.natsenka_k_sebest_pct[idx.prices[p[0]]] = Math.round((p[1] / r[9] - 1) * 100); }); }
@@ -1041,7 +1234,15 @@ function toolTovary_(a) {
     if (r[8]) o.zakupochnaya_tsena = r[8];
     if (storeNo < 0 && r[7].length > 0) { o.po_skladam = {}; r[7].forEach(function (s) { if (s[1]) o.po_skladam[idx.stores[s[0]]] = s[1]; }); }
     return o;
-  });
+  };
+  var limit = lim_(a.limit, 40, 150);
+  out.pokazano = Math.min(limit, hits.length);
+  out.tovary = hits.slice(0, limit).map(describe);
+  if (similar.length) {
+    out.pohozhie_po_kornyu = similar.map(describe);
+    out.pohozhie_poyasnenie = 'Товары, в названии которых те же слова в другой форме. Если по смыслу это то же, о чём спрашивают, — включи их в ответ наравне с основными; если другое — не упоминай';
+  }
+  verifyPrices_(idx, noPrices); // пустую цену не принимаем на веру: перечитываем карточку товара
   return out;
 }
 
@@ -1586,7 +1787,7 @@ function log_(msg, who, question, used, started, answer, usd) {
     sh.appendRow([
       Utilities.formatDate(new Date(), TZ, 'dd.MM.yyyy HH:mm:ss'),
       msg.chat.title || 'личка', who, String(question).slice(0, 1000),
-      used.join('\n').slice(0, 1000), Math.round((Date.now() - started) / 1000), plain_(String(answer)).slice(0, 1500),
+      used.join('\n').slice(0, 3000), Math.round((Date.now() - started) / 1000), plain_(String(answer)).slice(0, 1500),
       USAGE.inp + ' / ' + USAGE.out, Math.round((usd || 0) * 10000) / 10000
     ]);
   } catch (e) { Logger.log('log_: ' + e); }

@@ -10,7 +10,7 @@
  * Свойства скрипта: MS_TOKEN, OPENAI_KEY, BOT_TOKEN, RELAY_SECRET, WORKER_URL.
  */
 
-var VERSION = '1.5 · 11';
+var VERSION = '1.5 · 12';
 var MS = 'https://api.moysklad.ru/api/remap/1.2/';
 var TZ = 'Asia/Yerevan';
 var MS_TZ = 'Europe/Moscow';
@@ -26,6 +26,7 @@ var TOKEN_BUDGET = 800000;    // входных токенов на вопрос
 var MAX_OUTPUT_TOKENS = 16000;// потолок ответа и рассуждений ИИ за один шаг
 var USAGE = { inp: 0, cached: 0, out: 0, calls: 0, chars: 0 }; // расход текущего вопроса
 var EXTRA = [];              // сообщения, которые скрипт отправит сам после ответа ИИ (длинные списки)
+var MODELS = [];             // модели, которые на этом вопросе реально ответили из OpenAI: идут в столбец «Модель» «Журнала»
 var NOTES = [];              // расхождения в данных МоегоСклада, замеченные за вопрос: идут в «Журнал» и разработчику
 var PRICE_CHECK_MAX = 12;    // у скольких товаров без цены за один запрос перечитывать карточку
 var OWN_BRANDS = 'Deus, Хулиган, Spectrum, Kraken, Satyr, Original Virginia, Morpheus';
@@ -40,7 +41,7 @@ var SETTINGS = [
   ['Дневной лимит токенов', '10000000', 'Сколько токенов ИИ бот может потратить за сутки на все вопросы. Исчерпан — бот до завтра отвечает, что лимит закончился. 0 — без лимита'],
   ['Цена за 1 млн токенов, вход / выход ($)', '2 / 10', 'Нужна только для оценки стоимости в «Журнале» и в /sklad_status. Поменяйте, если сменили модель']
 ];
-var LOG_HEADER = ['Когда', 'Чат', 'Кто', 'Вопрос', 'Куда ходил', 'Секунд', 'Ответ', 'Токены: вход / выход', '≈ $'];
+var LOG_HEADER = ['Когда', 'Чат', 'Кто', 'Вопрос', 'Куда ходил', 'Секунд', 'Ответ', 'Токены: вход / выход', '≈ $', 'Модель'];
 var FB_HEADER = ['Когда (Ереван)', 'Кто', 'Username', 'ID', 'Чат', 'Отзыв', 'Версия бота', 'Дошло разработчику', 'Статус (для разработчика)'];
 var USERS_HEADER = ['ID', 'Имя', 'Username', 'Личка', 'Первый раз', 'Последний раз'];
 
@@ -75,7 +76,7 @@ function nastroit() {
     lg.getRange(1, 1, 1, LOG_HEADER.length).setFontWeight('bold');
     lg.setFrozenRows(1);
   }
-  lg.getRange(1, 1, 1, LOG_HEADER.length).setValues([LOG_HEADER]).setFontWeight('bold'); // новые столбцы: токены и стоимость
+  lg.getRange(1, 1, 1, LOG_HEADER.length).setValues([LOG_HEADER]).setFontWeight('bold'); // новые столбцы: токены, стоимость, модель
   fbSheet_(); usersSheet_();
 
   var lines = ['Склад-бот ' + VERSION];
@@ -300,6 +301,7 @@ function handleUpdate_(update) {
   }
   EXTRA = [];
   NOTES = [];
+  MODELS = [];
   USAGE = { inp: 0, cached: 0, out: 0, calls: 0, chars: 0 };
   var started = Date.now();
   var who = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ') || msg.from.username || String(msg.from.id);
@@ -848,6 +850,8 @@ function openaiPost_(path, body) {
       USAGE.inp += u.input_tokens || u.prompt_tokens || 0;
       USAGE.out += u.output_tokens || u.completion_tokens || 0;
       USAGE.cached += ((u.input_tokens_details || u.prompt_tokens_details || {}).cached_tokens) || 0;
+      var sentModel = String(body.model || '').trim(); // то, что ушло в запросе, а не значение настройки
+      if (sentModel && MODELS.indexOf(sentModel) < 0) MODELS.push(sentModel);
       return j;
     }
     var why = text.slice(0, 300);
@@ -1784,11 +1788,23 @@ function log_(msg, who, question, used, started, answer, usd) {
   try {
     var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Журнал');
     if (!sh) return;
+    logHeader_(sh);
     sh.appendRow([
       Utilities.formatDate(new Date(), TZ, 'dd.MM.yyyy HH:mm:ss'),
       msg.chat.title || 'личка', who, String(question).slice(0, 1000),
       used.join('\n').slice(0, 3000), Math.round((Date.now() - started) / 1000), plain_(String(answer)).slice(0, 1500),
-      USAGE.inp + ' / ' + USAGE.out, Math.round((usd || 0) * 10000) / 10000
+      USAGE.inp + ' / ' + USAGE.out, Math.round((usd || 0) * 10000) / 10000,
+      MODELS.join(' + ')
     ]);
   } catch (e) { Logger.log('log_: ' + e); }
+}
+
+/** Дописывает в шапку «Журнала» недостающие столбцы в конце (если nastroit после обновления не запускали). Занятые ячейки не трогает. */
+function logHeader_(sh) {
+  try {
+    var from = 8, n = LOG_HEADER.length - from + 1; // «Токены», «≈ $», «Модель»
+    var rng = sh.getRange(1, from, 1, n), have = rng.getValues()[0], changed = false;
+    for (var i = 0; i < n; i++) if (!String(have[i] || '').trim()) { have[i] = LOG_HEADER[from - 1 + i]; changed = true; }
+    if (changed) rng.setValues([have]).setFontWeight('bold');
+  } catch (e) { Logger.log('logHeader_: ' + e); }
 }
